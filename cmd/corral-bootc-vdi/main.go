@@ -30,7 +30,7 @@ func metadata() map[string]any {
 		"api": "corral.plugin/v1", "name": "bootc-vdi", "version": version,
 		"description":       "Desktops join Flight Control, and update while nobody uses them",
 		"capabilities":      []string{"cli-command"},
-		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control"},
+		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "delete the devices of deleted VMs with your own account, when you ask for it"},
 		"supportedBackends": []string{"kubevirt"},
 		"ui": map[string]any{
 			"widgets":  []map[string]string{{"id": "pools", "title": "Desktop updates", "icon": "desktop", "command": "ui pools", "refresh": "30s"}},
@@ -63,7 +63,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), cleanCmd(o), uiCmd(o))
 	return c
 }
 
@@ -164,22 +164,31 @@ func (o *options) status(ctx context.Context) (map[string]kube.Status, error) {
 	return cluster.ReadStatus(ctx, o.home)
 }
 
+// report is the status of the one namespace that the person named.
+func (o *options) report(ctx context.Context) (kube.Status, error) {
+	if len(o.namespaces) != 1 {
+		return kube.Status{}, errors.New("name one namespace with --namespace")
+	}
+	all, err := o.status(ctx)
+	if err != nil {
+		return kube.Status{}, err
+	}
+	s, ok := all[o.namespaces[0]]
+	if !ok {
+		return s, fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
+	}
+	return s, nil
+}
+
 func statusCmd(o *options) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use: "status", Args: cobra.NoArgs,
 		Short: "Show the desktops, their image and what they wait for",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			all, err := o.status(cmd.Context())
+			s, err := o.report(cmd.Context())
 			if err != nil {
 				return err
-			}
-			if len(o.namespaces) != 1 {
-				return errors.New("name one namespace with --namespace")
-			}
-			s, ok := all[o.namespaces[0]]
-			if !ok {
-				return fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
 			}
 			if asJSON {
 				return json.NewEncoder(os.Stdout).Encode(s)
@@ -191,6 +200,9 @@ func statusCmd(o *options) *cobra.Command {
 			fmt.Fprintln(w, "POOL\tDESKTOP\tSTATE\tIMAGE\tDETAIL") //nolint:errcheck // Flush reports it
 			for _, d := range s.Desktops {
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", d.Pool, d.VM, d.State, d.Image, d.Detail) //nolint:errcheck // Flush reports it
+			}
+			for _, g := range s.Gone {
+				fmt.Fprintf(w, "%s\t%s\tVM deleted\t\tits device %s is left: corral bootc-vdi clean\n", g.Pool, g.VM, g.Device) //nolint:errcheck // Flush reports it
 			}
 			return w.Flush()
 		},

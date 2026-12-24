@@ -4,6 +4,7 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -124,6 +125,26 @@ func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
 			vm.Lease.Since, _ = time.Parse(time.RFC3339Nano, text(l, "spec", "acquireTime")) //nolint:errcheck // zero is very old
 		}
 		out = append(out, vm)
+	}
+	return out, nil
+}
+
+// UIDs lists all VMs of the namespace, in a pool or not.
+func (c *Cluster) UIDs(ctx context.Context) (map[string]bool, error) {
+	out := map[string]bool{}
+	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if list.GetContinue() != "" {
+		return nil, errors.New("the list of the VMs is not complete")
+	}
+	for i := range list.Items {
+		uid := string(list.Items[i].GetUID())
+		if uid == "" {
+			return nil, fmt.Errorf("the VM %s has no UID", list.Items[i].GetName())
+		}
+		out[uid] = true
 	}
 	return out, nil
 }

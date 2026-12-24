@@ -75,6 +75,9 @@ func (v VM) said(version string) bool {
 // Cluster is what the controller needs from Kubernetes.
 type Cluster interface {
 	VMs(ctx context.Context) ([]VM, error)
+	// UIDs are the UIDs of all VMs of the namespace, in a pool or not. An error
+	// means that nobody knows, and never that there are none.
+	UIDs(ctx context.Context) (map[string]bool, error)
 	Start(ctx context.Context, vm string) error
 	Stop(ctx context.Context, vm string) error
 	// Acquire makes the Lease of a VM. It is false when there is one already.
@@ -113,6 +116,19 @@ type State struct {
 type Report struct {
 	Draining bool    `json:"draining,omitempty"`
 	Desktops []State `json:"desktops"`
+	Gone     []Gone  `json:"gone,omitempty"`
 }
+
+// Gone is a device in Flight Control whose VM was deleted.
+type Gone struct {
+	Device string `json:"device"`
+	VM     string `json:"vm"`
+	UID    string `json:"uid"`
+	Pool   string `json:"pool"`
+}
+
+// maxGone keeps the report small enough for a ConfigMap. The next ones show when
+// these are cleaned.
+const maxGone = 1000
 
 func sameUUID(a, b string) bool { return a != "" && strings.EqualFold(a, b) }

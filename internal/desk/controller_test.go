@@ -27,6 +27,7 @@ type world struct {
 	silent  bool            // agents do not ask to join
 	leases  int
 	stopErr error
+	listErr error
 	yes     map[string]string // the last version that a person said yes to, by Lease
 	hit     []string          // people whose desktop restarted without their word
 }
@@ -76,6 +77,13 @@ func (w *world) VMs(context.Context) ([]VM, error) {
 		out = append(out, c)
 	}
 	return out, nil
+}
+func (w *world) UIDs(context.Context) (map[string]bool, error) {
+	out := map[string]bool{"golden": true}
+	for _, v := range w.vms {
+		out[v.UID] = true
+	}
+	return out, w.listErr
 }
 func (w *world) Start(_ context.Context, name string) error {
 	v := w.vm(name)

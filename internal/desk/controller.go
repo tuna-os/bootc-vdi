@@ -91,7 +91,7 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) {
 // must remember is in the Lease and in the labels of the device, so it can stop
 // at any point and go on after a restart. Without a report it saw nothing.
 func (c *Controller) Round(ctx context.Context) (*Report, error) {
-	views, err := c.observe(ctx)
+	views, gone, err := c.observe(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -123,21 +123,25 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 			c.Log.Info(state, "vm", v.Name, "pool", v.Pool, "detail", detail)
 		}
 	}
-	return &Report{Draining: c.Drain, Desktops: states}, errors.Join(errs...)
+	return &Report{Draining: c.Drain, Desktops: states, Gone: gone}, errors.Join(errs...)
 }
 
-func (c *Controller) observe(ctx context.Context) ([]view, error) {
+func (c *Controller) observe(ctx context.Context) ([]view, []Gone, error) {
 	vms, err := c.Cluster.VMs(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("listing the desktops: %w", err)
+		return nil, nil, fmt.Errorf("listing the desktops: %w", err)
 	}
 	devices, err := c.Fleets.Devices(ctx, DeviceSpace+"="+c.Namespace)
 	if err != nil {
-		return nil, fmt.Errorf("listing the devices: %w", err)
+		return nil, nil, fmt.Errorf("listing the devices: %w", err)
+	}
+	gone, err := c.gone(ctx, vms, devices)
+	if err != nil {
+		return nil, nil, err
 	}
 	requests, err := c.Fleets.Requests(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("listing the requests to join: %w", err)
+		return nil, nil, fmt.Errorf("listing the requests to join: %w", err)
 	}
 	byUID := map[string][]*flightctl.Device{}
 	for i := range devices {
@@ -155,7 +159,7 @@ func (c *Controller) observe(ctx context.Context) ([]view, error) {
 		if _, ok := versions[vm.Fleet]; !ok {
 			version, err := c.Fleets.FleetVersion(ctx, vm.Fleet)
 			if err != nil && !errors.Is(err, flightctl.ErrNotFound) {
-				return nil, fmt.Errorf("reading fleet %s: %w", vm.Fleet, err)
+				return nil, nil, fmt.Errorf("reading fleet %s: %w", vm.Fleet, err)
 			}
 			versions[vm.Fleet] = version
 		}
@@ -187,7 +191,7 @@ func (c *Controller) observe(ctx context.Context) ([]view, error) {
 		}
 		views = append(views, v)
 	}
-	return views, nil
+	return views, gone, nil
 }
 
 func (c *Controller) step(ctx context.Context, v view, busy map[string]int, broken map[string]string) (string, string, error) {

@@ -2,6 +2,7 @@ package kube
 
 import (
 	"encoding/base64"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -88,6 +90,24 @@ func TestVMs(t *testing.T) {
 	}
 	if two.Ready || !two.Stopped || two.Assigned != "ana" || two.Lease != nil {
 		t.Errorf("%+v", two)
+	}
+}
+
+// Also the VM that is in no pool counts, and no answer is an error.
+func TestUIDs(t *testing.T) {
+	c := cluster(t)
+	if _, err := c.UIDs(t.Context()); err == nil {
+		t.Error("the golden VM of this test has no UID")
+	}
+	c = clusterOf(t, strings.Replace(objects, "office-golden,", "office-golden, uid: u3,", 1))
+	if got, err := c.UIDs(t.Context()); err != nil || !reflect.DeepEqual(got, map[string]bool{"u1": true, "u2": true, "u3": true}) {
+		t.Errorf("%v %v", got, err)
+	}
+	c.dyn.(*fake.FakeDynamicClient).PrependReactor("list", "virtualmachines", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("no answer")
+	})
+	if got, err := c.UIDs(t.Context()); err == nil || got != nil {
+		t.Errorf("%v %v", got, err)
 	}
 }
 
