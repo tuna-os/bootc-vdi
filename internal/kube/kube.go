@@ -3,6 +3,7 @@ package kube
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -67,7 +69,7 @@ func toVM(o *unstructured.Unstructured) desk.VM {
 	vm := desk.VM{
 		Name: o.GetName(), UID: string(o.GetUID()),
 		Pool: labels[desk.LabelPool], Fleet: labels[desk.LabelFleet],
-		Assigned: notes[desk.LabelAssigned], UpdateNow: notes[desk.AnnoUpdateNow],
+		Assigned: notes[desk.LabelAssigned],
 	}
 	if vm.Assigned == "" {
 		vm.Assigned = labels[desk.LabelAssigned]
@@ -107,7 +109,11 @@ func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
 			vm.Stopped = text(&list.Items[i], "status", "printableStatus") == "Stopped"
 		}
 		if l := leaseOf[desk.LeasePrefix+vm.Name]; l != nil {
-			vm.Lease = &desk.Lease{Holder: text(l, "spec", "holderIdentity"), Version: l.GetResourceVersion()}
+			notes := l.GetAnnotations()
+			vm.Lease = &desk.Lease{
+				Holder: text(l, "spec", "holderIdentity"), Version: l.GetResourceVersion(),
+				Ready: notes[desk.AnnoUpdateReady], Now: notes[desk.AnnoUpdateNow],
+			}
 			vm.Lease.Since, _ = time.Parse(time.RFC3339Nano, text(l, "spec", "acquireTime")) //nolint:errcheck // zero is very old
 		}
 		out = append(out, vm)
@@ -138,7 +144,7 @@ func (c *Cluster) lease(vm desk.VM) *unstructured.Unstructured {
 		// session, and its time limits for sessions do not end it.
 		"metadata": map[string]any{
 			"name": desk.LeasePrefix + vm.Name, "namespace": c.ns,
-			"labels": map[string]any{"app.kubernetes.io/managed-by": desk.Holder},
+			"labels": map[string]any{desk.LabelReserved: vm.Name},
 		},
 		"spec": map[string]any{
 			"holderIdentity": desk.Holder, "acquireTime": now, "renewTime": now, "leaseDurationSeconds": int64(leaseSeconds),
@@ -161,6 +167,28 @@ func (c *Cluster) Renew(ctx context.Context, vm desk.VM) error {
 	l := c.lease(vm)
 	l.SetResourceVersion(vm.Lease.Version)
 	_, err := c.dyn.Resource(leases).Namespace(c.ns).Update(ctx, l, metav1.UpdateOptions{})
+	return err
+}
+
+// Offer writes on the Lease of the person who has the VM. Corral shows it.
+func (c *Cluster) Offer(ctx context.Context, vm desk.VM, version string) error {
+	marks := map[string]any{desk.AnnoUpdateReady: version}
+	if version == "" {
+		marks = map[string]any{desk.AnnoUpdateReady: nil, desk.AnnoUpdateNow: nil}
+	}
+	return c.mark(ctx, vm.Name, vm.Lease.Version, marks)
+}
+
+// mark changes annotations of a Lease, if it is still at version.
+func (c *Cluster) mark(ctx context.Context, vm, version string, marks map[string]any) error {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": version, "annotations": marks}})
+	if err != nil {
+		return err
+	}
+	_, err = c.dyn.Resource(leases).Namespace(c.ns).Patch(ctx, desk.LeasePrefix+vm, types.MergePatchType, patch, metav1.PatchOptions{})
+	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+		return nil // Corral changed it: the next round looks again
+	}
 	return err
 }
 

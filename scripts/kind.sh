@@ -37,7 +37,6 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export KUBECONFIG=$WORK/kubeconfig
 export XDG_CONFIG_HOME=$WORK/config # keeps this sign-in apart from your own
 export CORRAL_PLUGIN_DIR=$WORK/plugins
-export FLIGHTCTL_SERVER=$API FLIGHTCTL_CA_FILE=$WORK/ca.crt FLIGHTCTL_TOKEN_FILE=$WORK/token
 PATH=$WORK/bin:$PATH
 mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME" "$CORRAL_PLUGIN_DIR"
 
@@ -150,8 +149,6 @@ sign_in() {
   kubectl -n flightctl get secret flightctl-ca-bundle -o jsonpath='{.data.ca-bundle\.crt}' | base64 -d >"$WORK/ca.crt"
   token=$(kubectl -n flightctl create token flightctl-admin --duration=8h)
   flightctl login "$API" --certificate-authority "$WORK/ca.crt" --token "$token"
-  # For the plugin's own commands on this machine.
-  (umask 077 && echo "$token" >"$WORK/token")
   org=$(flightctl get organizations -o json | jq -r '.items[0].metadata.name')
   flightctl config set-organization "$org"
 }
@@ -223,8 +220,8 @@ fleet() {
 
 vdi() { corral vdi -n "$NS" "$@"; }
 desks() { corral bootc-vdi -n "$NS" "$@"; }
-state() { desks status --json | jq -r --arg vm "$1" '.[] | select(.vm == $vm) | .state'; }
-image_of() { desks status --json | jq -r --arg vm "$1" '.[] | select(.vm == $vm) | .image'; }
+state() { desks status --json | jq -r --arg vm "$1" '.desktops[] | select(.vm == $vm) | .state'; }
+image_of() { desks status --json | jq -r --arg vm "$1" '.desktops[] | select(.vm == $vm) | .image'; }
 is() { [ "$(state "$1")" = "$2" ]; }
 good() { is "$1" "up to date" && [ "$(image_of "$1")" = "$IMAGE:$2" ]; }
 holder() { kubectl -n "$NS" get lease "corral-vdi-$1" --ignore-not-found -o jsonpath='{.spec.holderIdentity}'; }
@@ -235,7 +232,7 @@ boot_of() { device "$1" | jq -r .status.systemInfo.bootID; }
 # online VM OLDBOOT: the desktop has started since, and has said so.
 online() { [ "$(boot_of "$1")" != "$2" ] && device "$1" | jq -e '.status.summary.status == "Online"'; }
 members() { kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o name | cut -d/ -f2; }
-one_failed() { desks status --json | jq -e 'any(.state == "failed")'; }
+one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'; }
 
 controller() {
   docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
@@ -251,7 +248,7 @@ can() { kubectl auth can-i "$1" "$2" -n "$3" --as=system:serviceaccount:bootc-vd
 rights() {
   local x
   for x in "get secrets $NS" "delete virtualmachines.kubevirt.io $NS" "patch virtualmachines.kubevirt.io $NS" \
-    "create pods $NS" "update fleets.flightctl.io flightctl" "delete devices.flightctl.io flightctl" \
+    "create pods $NS" "get configmaps $NS" "patch configmaps/flightctl-ca bootc-vdi" "update fleets.flightctl.io flightctl" "delete devices.flightctl.io flightctl" \
     "create certificatesigningrequests.flightctl.io flightctl" "get devices.flightctl.io/console flightctl"; do
     # shellcheck disable=SC2086 # three words
     [ "$(can $x)" = no ] || fail "the controller may $x"
@@ -289,7 +286,7 @@ pool() {
 }
 
 test_all() {
-  local ana other boot broken
+  local ana other boot broken offered
 
   say "The image changes while Ana works"
   vdi pool assign "$POOL" ana
@@ -320,7 +317,7 @@ test_all() {
   say "A version that fails"
   fleet v2 /etc/corral-bad
   until_ok 900 "one desktop says that the version failed" one_failed
-  broken=$(desks status --json | jq -r '.[] | select(.state == "failed").vm')
+  broken=$(desks status --json | jq -r '.desktops[] | select(.state == "failed").vm')
   [ "$(wc -w <<<"$broken")" = 1 ] || fail "more than one desktop tried the version"
   other=$(members | grep -vx "$broken")
   desks status
@@ -331,10 +328,16 @@ test_all() {
   fleet v2 /etc/corral-good
   until_ok 900 "the next version repairs the failed desktop" good "$broken" v2
   is "$other" "update waits" || fail "Ana's desktop: $(state "$other")"
+  offered=$(kubectl -n "$NS" get lease "corral-vdi-$other" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-update-ready}')
+  [ -n "$offered" ] || fail "Corral cannot show Ana that an update waits"
+  ok "Ana's claim says that version $offered waits"
   desks update-now "$other"
   until_ok 600 "Ana's desktop updates when Ana says so" good "$other" v2
   held_by "$other" ana || fail "Ana lost the desktop"
   desks status
+  desks ui pools | jq -e '.kind == "rows" and .rows[0].state == "ok"' >/dev/null || fail "Corral's widget: $(desks ui pools)"
+  desks ui desktops | jq -e --argjson n "$SIZE" '.kind == "table" and (.rows | length) == $n' >/dev/null || fail "Corral's page: $(desks ui desktops)"
+  ok "the plugin gives Corral its widget and its page"
 }
 
 down() {

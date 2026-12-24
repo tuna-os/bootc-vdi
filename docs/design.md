@@ -1,7 +1,6 @@
 # Virtual desktops from bootc images, with Flight Control
 
-**Status:** Steps 1 to 3 are built and run in CI, and most of step 4. The rest is
-not built.
+**Status:** Steps 1 to 4 are built. The rest is not built.
 **Date:** 2026-12-24
 **Builds on:** [RFC-0001](https://github.com/tuna-os/corral/blob/main/docs/rfc/0001-vdi-plugin.md) (desktop pools),
 [RFC-0005](https://github.com/tuna-os/corral/blob/main/docs/rfc/0005-integrated-display.md) (the display), both in
@@ -129,7 +128,12 @@ writer wins:
   desktops in that time. Corral needed no change for this.
 - **A desktop in use:** the person has the claim, so the controller cannot take
   it. It takes it after the person leaves. `corral bootc-vdi update-now` is for a
-  person who does not want to wait. A button for it in Corral comes later.
+  person who does not want to wait. The controller writes the version that waits
+  on the person's claim, Corral shows a button, and the yes goes on the claim
+  too. So it ends when the person leaves, and counts for that version only. The
+  contract is in
+  [Corral's documentation](https://github.com/tuna-os/corral/blob/main/docs/vdi.md),
+  and another update system can use it.
 - **A version that fails:** the desktop keeps the claim, and no other desktop of
   the pool starts that version. A new version of the fleet repairs it.
 
@@ -170,8 +174,9 @@ The first command is Corral's own and builds the disk and the pool. The second i
 this project's plugin. After that, the admin changes the image in the fleet, best
 from Git, as Flight Control intends. The plugin never writes to a fleet.
 
-**Desktops** in the dashboard shows for each one, beside its user: the image, up
-to date or not, healthy or not. An admin sees one list and not two.
+In the dashboard, the plugin's page **Desktop images** shows for each desktop its
+image and what it waits for, failures first. The controller writes that to a
+ConfigMap, so neither Corral nor its users need an account in Flight Control.
 
 ## The computers on the desks
 
@@ -188,15 +193,30 @@ because any browser works today.
 2. **Pools from an image.** `corral vdi pool create --image`, without Flight
    Control. Also good on its own: no golden VM, and each clone has its own
    identity. Built.
-3. **Join.** The credential, the approval by UUID, and `status`. Built. The state
-   in Corral's dashboard is not.
-4. **Updates that wait for people.** Built. The button is not.
+3. **Join.** The credential, the approval by UUID, and `status`, also in
+   Corral's dashboard. Built.
+4. **Updates that wait for people.** Built, with a button in Corral.
 5. **Fresh desktops** from the fleet's image, then home disks.
 6. **The computers on the desks.**
 
 The screen matters for all of them. Corral's
 [integrated display](https://github.com/tuna-os/corral/blob/main/display/README.md) is a prototype. One-click connect
 opens it without a second sign-in.
+
+## What others build
+
+Read on 2026-12-24. None of these is about desktops that people use.
+
+- [image-mode-fleet](https://github.com/raffaelespazzoli/image-mode-fleet) runs
+  bootc servers on OpenShift Virtualization with Flight Control. It also lets a
+  VM in only if its hardware UUID is that of a VM that runs, so two projects came
+  to the same check. It changes the OS by making the VMs again from a new disk.
+  It has no license that we found, so we use no code of it.
+- [box1](https://github.com/box1-org/box1-docs/issues/46) updated a bootc VM on
+  KubeVirt in place. The image needed a tag that moves, the registry's sign-in
+  and its CA.
+- [KubeVirt's request for bootc disks](https://github.com/kubevirt/kubevirt/issues/13212)
+  is closed without a design, so Corral builds the disk.
 
 ## Not in this project
 

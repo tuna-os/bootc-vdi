@@ -20,7 +20,7 @@ import (
 const objects = `
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
-metadata: {name: office-1, namespace: desks, uid: u1, labels: {corral.dev/vdi-pool: office, bootc-vdi.corral.dev/fleet: f}, annotations: {bootc-vdi.corral.dev/update-now: v3}}
+metadata: {name: office-1, namespace: desks, uid: u1, labels: {corral.dev/vdi-pool: office, bootc-vdi.corral.dev/fleet: f}}
 status: {printableStatus: Running}
 ---
 apiVersion: kubevirt.io/v1
@@ -40,7 +40,7 @@ status: {phase: Running}
 ---
 apiVersion: coordination.k8s.io/v1
 kind: Lease
-metadata: {name: corral-vdi-office-1, namespace: desks, resourceVersion: "9"}
+metadata: {name: corral-vdi-office-1, namespace: desks, resourceVersion: "9", annotations: {corral.dev/vdi-update-ready: v3}}
 spec: {holderIdentity: ben, acquireTime: "2026-01-02T03:04:05.000000Z"}
 `
 
@@ -64,7 +64,7 @@ func cluster(t *testing.T) *Cluster {
 		objs = append(objs, o)
 	}
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		vms: "VirtualMachineList", instances: "VirtualMachineInstanceList", leases: "LeaseList", secrets: "SecretList",
+		vms: "VirtualMachineList", instances: "VirtualMachineInstanceList", configMaps: "ConfigMapList", leases: "LeaseList", secrets: "SecretList",
 	}, objs...)
 	return &Cluster{ns: "desks", dyn: client, now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }}
 }
@@ -75,8 +75,8 @@ func TestVMs(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	one, two := got[0], got[1]
-	if !one.Ready || one.Stopped || one.BoardUUID != "abc" || one.UpdateNow != "v3" || one.Fleet != "f" ||
-		one.Lease == nil || one.Lease.Holder != "ben" || one.Lease.Since.Year() != 2026 {
+	if !one.Ready || one.Stopped || one.BoardUUID != "abc" || one.Fleet != "f" ||
+		one.Lease == nil || one.Lease.Holder != "ben" || one.Lease.Ready != "v3" || one.Lease.Since.Year() != 2026 {
 		t.Errorf("%+v", one)
 	}
 	if two.Ready || !two.Stopped || two.Assigned != "ana" || two.Lease != nil {
@@ -105,6 +105,52 @@ func TestLease(t *testing.T) {
 	}
 	if err := c.Release(t.Context(), desk.VM{Name: "office-2", Lease: &desk.Lease{Holder: desk.Holder}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUpdateNow(t *testing.T) {
+	c := cluster(t)
+	if v, err := c.UpdateNow(t.Context(), "office-1"); err != nil || v != "v3" {
+		t.Fatalf("%q %v", v, err)
+	}
+	vms, err := c.VMs(t.Context())
+	if err != nil || vms[0].Lease.Now != "v3" {
+		t.Fatalf("%+v %v", vms, err)
+	}
+	if err := c.Offer(t.Context(), vms[0], ""); err != nil {
+		t.Fatal(err)
+	}
+	if vms, err = c.VMs(t.Context()); err != nil || vms[0].Lease.Now != "" || vms[0].Lease.Ready != "" {
+		t.Fatalf("%+v %v", vms[0].Lease, err)
+	}
+	if _, err := c.UpdateNow(t.Context(), "office-1"); err == nil {
+		t.Error("said yes to nothing")
+	}
+	if _, err := c.UpdateNow(t.Context(), "office-2"); err == nil {
+		t.Error("said yes for nobody")
+	}
+}
+
+func TestStatus(t *testing.T) {
+	c := cluster(t)
+	if _, err := c.ReadStatus(t.Context(), "home"); err == nil {
+		t.Error("read a status that does not exist")
+	}
+	publish := c.Publisher("home")
+	states := []desk.State{{VM: "office-1", Pool: "office", State: "up to date"}}
+	if err := publish(t.Context(), states); err == nil {
+		t.Error("the failure was lost")
+	}
+	o := load(t, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: bootc-vdi-status, namespace: home}")[0]
+	if _, err := c.dyn.Resource(configMaps).Namespace("home").Create(t.Context(), o, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(t.Context(), states); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ReadStatus(t.Context(), "home")
+	if err != nil || len(got["desks"].Desktops) != 1 || got["desks"].Desktops[0] != states[0] || got["desks"].Time.Year() != 2026 {
+		t.Fatalf("%+v %v", got, err)
 	}
 }
 

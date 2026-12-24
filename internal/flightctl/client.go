@@ -72,6 +72,13 @@ func (d Device) Runs(version string) bool {
 		d.Status.Updated.Status == "UpToDate"
 }
 
+// Pending reports a version that the device was given and does not run yet. It
+// installs that and restarts, also after it left the fleet.
+func (d Device) Pending() bool {
+	given := d.Metadata.Annotations[annoRenderedVersion]
+	return given != "" && given != d.Status.Config.RenderedVersion
+}
+
 // UpdateError is why the last update failed, or empty.
 func (d Device) UpdateError() string {
 	for _, c := range d.Status.Conditions {

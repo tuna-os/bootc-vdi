@@ -28,7 +28,7 @@ rules:
   # rule, so this covers all Leases of the namespace.
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
-    verbs: [list, create, update, delete]
+    verbs: [list, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -39,6 +39,39 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: bootc-vdi
+subjects:
+  - kind: ServiceAccount
+    name: bootc-vdi
+    namespace: bootc-vdi
+---
+# What the controller did last, for corral bootc-vdi status and Corral's screens.
+# Who may read it sees the desktops and their images, and no names of persons.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bootc-vdi-status
+  namespace: bootc-vdi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bootc-vdi-status
+  namespace: bootc-vdi
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [bootc-vdi-status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bootc-vdi-status
+  namespace: bootc-vdi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bootc-vdi-status
 subjects:
   - kind: ServiceAccount
     name: bootc-vdi

@@ -19,6 +19,7 @@ type Controller struct {
 	Timeout   time.Duration // for one join or one update
 	Now       func() time.Time
 	Log       *slog.Logger
+	Publish   func(context.Context, []State) error // may be nil
 
 	last     map[string]string    // the last state that was logged, by VM UID
 	joinWait map[string]time.Time // when to try a failed join again, by VM UID
@@ -52,7 +53,11 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) error {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		if _, err := c.Round(ctx); err != nil && ctx.Err() == nil {
+		states, err := c.Round(ctx)
+		if states != nil && c.Publish != nil {
+			err = errors.Join(err, c.Publish(ctx, states))
+		}
+		if err != nil && ctx.Err() == nil {
 			c.Log.Error("round", "error", err)
 		}
 		select {
@@ -100,44 +105,6 @@ func (c *Controller) Round(ctx context.Context) ([]State, error) {
 		}
 	}
 	return states, errors.Join(errs...)
-}
-
-// Observe reports the desktops and changes nothing.
-func (c *Controller) Observe(ctx context.Context) ([]State, error) {
-	views, err := c.observe(ctx)
-	if err != nil {
-		return nil, err
-	}
-	states := make([]State, 0, len(views))
-	for _, v := range views {
-		s := State{VM: v.Name, Pool: v.Pool}
-		s.State, s.Detail = describe(v)
-		if v.device != nil {
-			s.Image = v.device.Status.OS.Image
-		}
-		states = append(states, s)
-	}
-	return states, nil
-}
-
-func describe(v view) (string, string) {
-	switch {
-	case v.problem != "":
-		return "problem", v.problem
-	case v.device == nil && v.ours():
-		return "joining", ""
-	case v.device == nil:
-		return "not joined", ""
-	case v.failed():
-		return "failed", "version " + v.version + ": " + v.device.UpdateError()
-	case v.on():
-		return "updating", "to version " + v.version
-	case v.device.TemplateVersion() == v.version:
-		return "up to date", ""
-	case v.taken():
-		return "update waits", "a person has this desktop"
-	}
-	return "update waits", "for its turn"
 }
 
 func (c *Controller) observe(ctx context.Context) ([]view, error) {
@@ -283,7 +250,7 @@ func (c *Controller) finish(ctx context.Context, v view) (string, string, error)
 		return "updating", "reserved", nil
 	}
 	name, key := v.device.Metadata.Name, v.UID+" "+v.version
-	if v.taken() && v.UpdateNow != v.version && v.device.TemplateVersion() != v.version {
+	if v.taken() && !v.said(v.version) && v.device.TemplateVersion() != v.version {
 		// The fleet changed after the person said yes to an older version.
 		return "update waits", "a person has this desktop", c.Fleets.SetLabels(ctx, name, map[string]string{DeviceUpdates: "off"})
 	}
@@ -327,6 +294,9 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		}
 		return "failed", "version " + v.version + ": change the fleet to go on", nil
 	case v.device.TemplateVersion() == v.version:
+		if v.Lease != nil && v.Lease.Ready != "" && v.device.Runs(v.version) {
+			return "up to date", "", c.Cluster.Offer(ctx, v.VM, "")
+		}
 		if !v.ours() {
 			return "up to date", "", nil
 		}
@@ -339,10 +309,18 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		}
 		return c.giveBack(ctx, v, "up to date")
 	case v.taken():
-		if v.UpdateNow == v.version {
+		if v.said(v.version) {
 			return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
 		}
+		if v.Lease != nil && v.Lease.Ready != v.version && broken[v.Pool] == "" {
+			return "update waits", "a person has this desktop", c.Cluster.Offer(ctx, v.VM, v.version)
+		}
 		return "update waits", "a person has this desktop", nil
+	case !v.ours() && v.device.Pending():
+		// It restarts at some point after its next start. The person who said yes
+		// to that has left, so it does not wait for its turn.
+		_, err := c.Cluster.Acquire(ctx, v.VM)
+		return "reserved", "to finish an update", err
 	case broken[v.Pool] != "" && !v.ours():
 		return "update waits", broken[v.Pool] + " failed with this version", nil
 	case !v.ours():

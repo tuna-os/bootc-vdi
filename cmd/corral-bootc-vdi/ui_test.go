@@ -1,0 +1,62 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tuna-os/bootc-vdi/internal/desk"
+	"github.com/tuna-os/bootc-vdi/internal/kube"
+)
+
+var now = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+func text(t *testing.T, d document) string {
+	t.Helper()
+	b, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestDocuments(t *testing.T) {
+	all := map[string]kube.Status{"desks": {Time: now, Desktops: []desk.State{
+		{VM: "office-1", Pool: "office", State: "up to date", Image: "desk:v2"},
+		{VM: "office-2", Pool: "office", State: "failed", Detail: strings.Repeat("é", 300)},
+		{VM: "lab-1", Pool: "lab", State: "update waits"},
+	}}}
+	page := desktopsPage(all, now)
+	rows := page.Rows.([][]string)
+	if rows[0][1] != "office-2" || len(rows[0][4]) > maxText || rows[2][1] != "office-1" {
+		t.Errorf("%q", rows)
+	}
+	want := `{"kind":"rows","rows":[{"label":"lab","value":"0 of 1 up to date","state":"warn"},{"label":"office","value":"1 of 2 up to date, 1 failed","state":"bad"}]}`
+	if got := text(t, poolsWidget(all, now)); got != want {
+		t.Error(got)
+	}
+	later := now.Add(time.Hour)
+	if got := text(t, poolsWidget(all, later)); !strings.Contains(got, "Is it running?") {
+		t.Error(got)
+	}
+	if got := desktopsPage(all, later).Rows.([][]string); got[0][2] != "controller silent" {
+		t.Errorf("%q", got[0])
+	}
+	if d := desktopsPage(nil, now); d.Kind != "message" {
+		t.Errorf("%+v", d)
+	}
+}
+
+func TestLongPageIsCut(t *testing.T) {
+	var many []desk.State
+	for i := range 300 {
+		many = append(many, desk.State{VM: fmt.Sprint(i), State: "up to date"})
+	}
+	many = append(many, desk.State{VM: "broken", State: "problem"})
+	rows := desktopsPage(map[string]kube.Status{"d": {Time: now, Desktops: many}}, now).Rows.([][]string)
+	if len(rows) != maxRows || rows[0][1] != "broken" || rows[maxRows-1][2] != "and 102 more" {
+		t.Errorf("%d %q", len(rows), rows[len(rows)-1])
+	}
+}

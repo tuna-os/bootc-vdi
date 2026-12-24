@@ -103,6 +103,16 @@ func (w *world) Renew(_ context.Context, vm VM) error {
 	w.vm(vm.Name).Lease.Since = w.now
 	return nil
 }
+func (w *world) Offer(_ context.Context, vm VM, version string) error {
+	l := w.vm(vm.Name).Lease
+	if l.Version != vm.Lease.Version || l.Holder == Holder {
+		return errors.New("an offer to nobody")
+	}
+	if l.Ready = version; version == "" {
+		l.Now = ""
+	}
+	return nil
+}
 func (w *world) Release(_ context.Context, vm VM) error {
 	v := w.vm(vm.Name)
 	if v.Lease == nil || v.Lease.Version != vm.Lease.Version {
@@ -183,8 +193,8 @@ func (w *world) live() {
 		if !v.Ready || given == "" || d.Status.Config.RenderedVersion == given {
 			continue
 		}
-		if v.taken() && v.UpdateNow != given {
-			w.hit = append(w.hit, v.Name+" of "+v.Lease.Holder)
+		if v.taken() && !v.said(given) {
+			w.hit = append(w.hit, fmt.Sprintf("%s of %s: given %s, fleet %s, lease %+v, failed %q, on %s", v.Name, v.Lease.Holder, given, w.version, *v.Lease, d.Metadata.Labels[DeviceFailed], d.Metadata.Labels[DeviceUpdates]))
 		}
 		d.Status.Conditions = nil
 		if w.bad[given] {
@@ -292,12 +302,12 @@ func TestPersonCanSayNow(t *testing.T) {
 	w.lease("office-1", "ana")
 	_ = w.Start(t.Context(), "office-1")
 	w.version = "v2"
-	w.vm("office-1").UpdateNow = "v1" // the word for an older version does not count
+	w.vm("office-1").Lease.Now = "v1" // the word for an older version does not count
 	w.rounds(c, 10)
 	if w.image("office-1") != "desk:v1" {
 		t.Fatal("it updated for an old word")
 	}
-	w.vm("office-1").UpdateNow = "v2"
+	w.vm("office-1").Lease.Now = "v2"
 	w.rounds(c, 10)
 	if w.image("office-1") != "desk:v2" || w.vm("office-1").Lease.Holder != "ana" {
 		t.Fatal("it did not update, or Ana lost the desktop")
@@ -309,7 +319,7 @@ func TestPersonLeavesDuringUpdateNow(t *testing.T) {
 	w.rounds(c, 40)
 	w.lease("office-1", "ana")
 	w.version = "v2"
-	w.vm("office-1").UpdateNow = "v2"
+	w.vm("office-1").Lease.Now = "v2"
 	w.rounds(c, 1)
 	w.vm("office-1").Lease = nil
 	w.rounds(c, 1)
@@ -438,11 +448,25 @@ func TestStopErrorKeepsDesktopReserved(t *testing.T) {
 	}
 }
 
-func TestObserveChangesNothing(t *testing.T) {
+func TestPersonSeesTheUpdateThatWaits(t *testing.T) {
 	w, c := newWorld(t, 1)
-	s, err := c.Observe(t.Context())
-	if err != nil || s[0].State != "not joined" || w.leases != 0 {
-		t.Fatalf("%+v %v", s, err)
+	w.rounds(c, 40)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.rounds(c, 1)
+	l := w.vm("office-1").Lease
+	if l.Ready != "" {
+		t.Fatalf("offered %q, but Ana has it", l.Ready)
+	}
+	w.version = "v2"
+	w.rounds(c, 1)
+	if l.Ready != "v2" {
+		t.Fatalf("offered %q", l.Ready)
+	}
+	l.Now = l.Ready
+	w.rounds(c, 10)
+	if l.Ready != "" || l.Now != "" {
+		t.Fatalf("still offers %q after the update", l.Ready)
 	}
 }
 
@@ -477,7 +501,7 @@ func TestRandomDays(t *testing.T) {
 				c.Parallel = 2
 			case 6:
 				if v.taken() {
-					v.UpdateNow = w.version
+					v.Lease.Now = v.Lease.Ready
 				}
 			}
 			w.rounds(c, 1)
@@ -503,7 +527,7 @@ func TestFreeDesktopWithBadVersionIsReserved(t *testing.T) {
 	w.lease("office-1", "ana")
 	_ = w.Start(t.Context(), "office-1")
 	w.version, w.bad["v2"] = "v2", true
-	w.vm("office-1").UpdateNow = "v2"
+	w.vm("office-1").Lease.Now = "v2"
 	w.rounds(c, 10)
 	_ = w.Stop(t.Context(), "office-1")
 	w.vm("office-1").Lease = nil

@@ -19,6 +19,8 @@ release yet, so you build it yourself.
 You need KubeVirt with snapshots, Flight Control 1.4 with Kubernetes sign-in in
 the same cluster, and Corral. The image needs Flight Control's agent, in the
 version of your service, and cloud-init. `scripts/kind.sh` has such an image.
+If your registry needs a sign-in or has its own CA, the image needs those too:
+each desktop pulls its updates itself.
 
 1. Build the plugin, and the image for the controller:
 
@@ -64,8 +66,14 @@ and stops it. After that you only change the fleet.
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi update-now DESKTOP` | Updates a desktop although a person has it. It restarts |
 
-Both ask Flight Control, so they need `--server`, `--ca-file` and `--token-file`,
-or `FLIGHTCTL_SERVER`, `FLIGHTCTL_CA_FILE` and `FLIGHTCTL_TOKEN_FILE`.
+Neither needs an account in Flight Control. The controller writes what it did to
+the ConfigMap `bootc-vdi-status` in its own namespace, and they read that.
+
+Corral shows the same: the widget **Desktop updates** and the page **Desktop
+images** come from this plugin. A person whose desktop has an update waiting sees
+**Update** beside it. That button needs a Corral with
+[updates that wait for people](https://github.com/tuna-os/corral/blob/main/docs/vdi.md),
+which is not released yet; `update-now` does the same without it.
 
 What happens to a desktop:
 

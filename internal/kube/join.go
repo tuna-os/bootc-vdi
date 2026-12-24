@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -111,27 +111,19 @@ func joinPatch(vm *unstructured.Unstructured, fleet, secret string) ([]byte, err
 	return json.Marshal(ops)
 }
 
-// UpdateNow says that this version may restart the desktop of a person.
-func (c *Cluster) UpdateNow(ctx context.Context, vm, version string) error {
-	if version == "" {
-		return errors.New("the fleet has no version yet")
+// UpdateNow says yes in the name of the person who has the desktop, as Corral's
+// Update button does. It returns the version.
+func (c *Cluster) UpdateNow(ctx context.Context, vm string) (string, error) {
+	l, err := c.dyn.Resource(leases).Namespace(c.ns).Get(ctx, desk.LeasePrefix+vm, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("nobody has %s, so it updates by itself", vm)
 	}
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{desk.AnnoUpdateNow: version}}})
-	if err != nil {
-		return err
-	}
-	_, err = c.dyn.Resource(vms).Namespace(c.ns).Patch(ctx, vm, types.MergePatchType, patch, metav1.PatchOptions{})
-	return err
-}
-
-// FleetOf is the fleet of one desktop.
-func (c *Cluster) FleetOf(ctx context.Context, vm string) (string, error) {
-	o, err := c.dyn.Resource(vms).Namespace(c.ns).Get(ctx, vm, metav1.GetOptions{})
 	if err != nil {
 		return "", err
 	}
-	if fleet := o.GetLabels()[desk.LabelFleet]; fleet != "" {
-		return fleet, nil
+	version := l.GetAnnotations()[desk.AnnoUpdateReady]
+	if version == "" {
+		return "", fmt.Errorf("no update waits for %s", vm)
 	}
-	return "", fmt.Errorf("%s has not joined a fleet", vm)
+	return version, c.mark(ctx, vm, l.GetResourceVersion(), map[string]any{desk.AnnoUpdateNow: version})
 }

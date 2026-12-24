@@ -24,12 +24,15 @@ const (
 	LabelMode     = "corral.dev/vdi-mode"
 	LabelAssigned = "corral.dev/vdi-assigned-to"
 	LeasePrefix   = "corral-vdi-"
+	LabelReserved = "corral.dev/vdi-reserved" // on our own Leases
 
-	// On the VM. LabelFleet marks a VM that should be in Flight Control.
-	// AnnoUpdateNow holds the fleet version that may restart the desktop
-	// although a person has it.
-	LabelFleet    = "bootc-vdi.corral.dev/fleet"
-	AnnoUpdateNow = "bootc-vdi.corral.dev/update-now"
+	// On the Lease of a person: the version that waits for them, and the
+	// version that they said yes to. Both end with the claim.
+	AnnoUpdateReady = "corral.dev/vdi-update-ready"
+	AnnoUpdateNow   = "corral.dev/vdi-update-now"
+
+	// LabelFleet is on a VM that should be in Flight Control.
+	LabelFleet = "bootc-vdi.corral.dev/fleet"
 
 	// On the device. Only a device with DeviceUpdates=on is in the fleet.
 	DevicePool    = "corral.dev/pool"
@@ -45,13 +48,14 @@ type Lease struct {
 	Holder  string
 	Since   time.Time
 	Version string
+	Ready   string // AnnoUpdateReady
+	Now     string // AnnoUpdateNow
 }
 
 // VM is one member of a pool.
 type VM struct {
 	Name, UID, Pool, Fleet string
 	Assigned               string // a person that Corral assigned without a Lease
-	UpdateNow              string
 	Stopped                bool   // it is off, and has no instance
 	Ready                  bool   // it has a running instance
 	BoardUUID              string // of the running instance
@@ -63,6 +67,11 @@ func (v VM) taken() bool {
 	return v.Assigned != "" || v.Lease != nil && v.Lease.Holder != "" && v.Lease.Holder != Holder
 }
 
+// said reports a person's yes to version.
+func (v VM) said(version string) bool {
+	return version != "" && v.Lease != nil && v.Lease.Now == version
+}
+
 // Cluster is what the controller needs from Kubernetes.
 type Cluster interface {
 	VMs(ctx context.Context) ([]VM, error)
@@ -72,6 +81,9 @@ type Cluster interface {
 	Acquire(ctx context.Context, vm VM) (bool, error)
 	// Renew starts the time of our own Lease again.
 	Renew(ctx context.Context, vm VM) error
+	// Offer tells the person who has the VM that version waits for them. Empty
+	// takes the offer back.
+	Offer(ctx context.Context, vm VM, version string) error
 	// Release deletes the Lease, if it is still the one that vm shows.
 	Release(ctx context.Context, vm VM) error
 }
