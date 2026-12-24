@@ -1,6 +1,13 @@
 package flightctl
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -69,5 +76,32 @@ func TestAdminCalls(t *testing.T) {
 	}
 	if strings.Join(seen, "\n") != strings.Join(want, "\n") {
 		t.Errorf("%q", seen)
+	}
+}
+
+func TestCredentialEnds(t *testing.T) {
+	ends := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: ends}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	// As flightctl certificate request prints it.
+	config := "enrollment-service:\n  authentication:\n    client-certificate-data: " + cert + "\n    client-key-data: eA==\n  service:\n    server: https://x\n"
+	if got, err := CredentialEnds([]byte(config)); err != nil || !got.Equal(ends) {
+		t.Errorf("%v %v", got, err)
+	}
+	if got, err := CredentialEnds([]byte("enrollment-service: {authentication: {client-certificate: certs/x.crt}}")); err != nil || !got.IsZero() {
+		t.Errorf("%v %v", got, err)
+	}
+	for _, bad := range []string{"[", "enrollment-service: {authentication: {client-certificate-data: eA==}}"} {
+		if _, err := CredentialEnds([]byte(bad)); err == nil {
+			t.Errorf("%s: no error", bad)
+		}
 	}
 }

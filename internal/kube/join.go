@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,8 +20,9 @@ const diskName = "bootc-vdi-join"
 
 // Join marks the members of a pool for a fleet, and gives them the agent's
 // configuration through cloud-init. It is safe to run again, for example after
-// the pool grew or for a new credential.
-func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []byte) ([]string, error) {
+// the pool grew or for a new credential. ends is the end date of the credential,
+// or zero when it is not known.
+func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []byte, ends time.Time) ([]string, error) {
 	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool})
 	if err != nil {
 		return nil, err
@@ -32,7 +34,7 @@ func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []by
 	patches := map[string][]byte{}
 	for i := range list.Items {
 		// Look at all of them before the first change.
-		if patches[list.Items[i].GetName()], err = joinPatch(&list.Items[i], fleet, secret); err != nil {
+		if patches[list.Items[i].GetName()], err = joinPatch(&list.Items[i], fleet, secret, ends); err != nil {
 			return nil, err
 		}
 	}
@@ -51,9 +53,20 @@ func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []by
 }
 
 // userData puts the agent's configuration where the agent looks for it.
+// cloud-init writes files only at the first start of a VM. bootcmd runs at each
+// start, so a desktop that did not get in with an old credential takes the new
+// one. A desktop that has joined has agent.crt and stays as it is.
 func userData(agentConfig []byte) string {
-	return "#cloud-config\nwrite_files:\n  - path: /etc/flightctl/config.yaml\n    permissions: \"0600\"\n" +
-		"    encoding: b64\n    content: " + base64.StdEncoding.EncodeToString(agentConfig) + "\n"
+	const file = "/etc/flightctl/config.yaml"
+	config := base64.StdEncoding.EncodeToString(agentConfig)
+	return "#cloud-config\nwrite_files:\n  - path: " + file + "\n    permissions: \"0600\"\n" +
+		"    encoding: b64\n    content: " + config + "\n" +
+		"bootcmd:\n  - |\n" +
+		"    if [ ! -e /var/lib/flightctl/certs/agent.crt ] && [ -e " + file + " ] &&\n" +
+		"       [ \"$(base64 -w0 <" + file + ")\" != '" + config + "' ]; then\n" +
+		"      echo '" + config + "' | base64 -d >" + file + "\n" +
+		"      systemctl --no-block try-restart flightctl-agent.service\n" +
+		"    fi\n"
 }
 
 func (c *Cluster) applySecret(ctx context.Context, name, data string) error {
@@ -66,9 +79,9 @@ func (c *Cluster) applySecret(ctx context.Context, name, data string) error {
 	return err
 }
 
-// joinPatch is the change to one VM: a label, and the disk if it is missing. It
-// fails if the VM is no longer the one that was read.
-func joinPatch(vm *unstructured.Unstructured, fleet, secret string) ([]byte, error) {
+// joinPatch is the change to one VM: a label, the end date of the credential, and
+// the disk if it is missing. It fails if the VM is no longer the one that was read.
+func joinPatch(vm *unstructured.Unstructured, fleet, secret string, ends time.Time) ([]byte, error) {
 	name := vm.GetName()
 	if vm.GetLabels()[desk.LabelMode] == "ephemeral" {
 		return nil, fmt.Errorf("%s is made new for each session, so it must not join: build its pool from the new image instead", name)
@@ -93,6 +106,15 @@ func joinPatch(vm *unstructured.Unstructured, fleet, secret string) ([]byte, err
 	ops := []op{
 		{"test", "/metadata/resourceVersion", vm.GetResourceVersion()},
 		{"add", "/metadata/labels/bootc-vdi.corral.dev~1fleet", fleet},
+	}
+	const endsPath = "/metadata/annotations/bootc-vdi.corral.dev~1credential-ends"
+	if _, has := vm.GetAnnotations()[desk.AnnoCredentialEnds]; !ends.IsZero() {
+		if vm.GetAnnotations() == nil {
+			ops = append(ops, op{"add", "/metadata/annotations", map[string]any{}})
+		}
+		ops = append(ops, op{"add", endsPath, ends.UTC().Format(time.RFC3339)})
+	} else if has {
+		ops = append(ops, op{Op: "remove", Path: endsPath})
 	}
 	for _, v := range volumes {
 		volume, _ := v.(map[string]any)

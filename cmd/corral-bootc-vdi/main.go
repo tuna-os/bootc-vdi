@@ -80,7 +80,11 @@ First get the agent's configuration from Flight Control:
 
 join puts it into a Secret and adds it to each desktop as a cloud-init disk. The
 image needs the agent and cloud-init. The controller then starts each free
-desktop, lets it in and stops it again. Run join again after the pool grew.`,
+desktop, lets it in and stops it again.
+
+Run join again after the pool grew. Run it with a new file before the credential
+ends: status warns 30 days before. The new one replaces the old one, and desktops
+that have joined do not need it.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := os.ReadFile(config)
 			if err != nil {
@@ -89,15 +93,27 @@ desktop, lets it in and stops it again. Run join again after the pool grew.`,
 			if len(data) == 0 {
 				return fmt.Errorf("%s is empty", config)
 			}
+			ends, err := flightctl.CredentialEnds(data)
+			if err != nil {
+				return fmt.Errorf("%s: %w", config, err)
+			}
+			if !ends.IsZero() && !time.Now().Before(ends) {
+				return fmt.Errorf("the credential in %s ended on %s: request a new one", config, ends.Format(time.DateOnly))
+			}
 			cluster, err := o.connect()
 			if err != nil {
 				return err
 			}
-			names, err := cluster.Join(cmd.Context(), args[0], fleet, data)
+			names, err := cluster.Join(cmd.Context(), args[0], fleet, data, ends)
 			if err != nil {
 				return err
 			}
 			fmt.Printf("%d desktops can join fleet %s\n", len(names), fleet)
+			if ends.IsZero() {
+				fmt.Printf("%s has no certificate in it, so nothing will say when it ends\n", config)
+				return nil
+			}
+			fmt.Printf("New desktops can join until %s\n", ends.Format(time.DateOnly))
 			return nil
 		},
 	}
@@ -195,6 +211,11 @@ func statusCmd(o *options) *cobra.Command {
 			}
 			if old := stale(s, time.Now()); old != "" {
 				fmt.Fprintln(os.Stderr, old)
+			}
+			for _, cred := range s.Credentials {
+				if warning := cred.Warning(time.Now()); warning != "" {
+					fmt.Fprintln(os.Stderr, "Warning: "+warning)
+				}
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "POOL\tDESKTOP\tSTATE\tIMAGE\tDETAIL") //nolint:errcheck // Flush reports it

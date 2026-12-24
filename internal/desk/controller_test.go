@@ -647,3 +647,49 @@ func TestDesktopIsNotGivenBackTooEarly(t *testing.T) {
 		}
 	})
 }
+
+func TestCredentialThatEnded(t *testing.T) {
+	w, c := newWorld(t, 2)
+	w.silent = true // the agents cannot ask with it
+	day := 24 * time.Hour
+	for _, v := range w.vms {
+		v.CredentialEnds = w.now.Add(10 * time.Minute)
+	}
+	w.lease("office-2", "ana")
+	// It ends while office-1 tries.
+	states := w.rounds(c, 20)
+	for i, s := range states {
+		if s.State != "not joined" || !strings.Contains(s.Detail, "ended on 2026-01-01") {
+			t.Errorf("%+v", s)
+		}
+		if v := w.vms[i]; v.ours() || !v.Stopped {
+			t.Errorf("%s is started for nothing: %+v", v.Name, v)
+		}
+	}
+	// A new one works at once.
+	w.silent = false
+	for _, v := range w.vms {
+		v.CredentialEnds = w.now.Add(365 * day)
+	}
+	w.rounds(c, 20)
+	if w.image("office-1") != "desk:v1" {
+		t.Error("it does not join with the new credential")
+	}
+}
+
+func TestCredentialWarning(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	for left, want := range map[time.Duration]string{
+		30 * day: "", 30*day - time.Second: "ends on 2026-01-30, in 29 days", time.Hour: "in 0 days", 0: "ended on 2026-01-01", -day: "ended on 2025-12-31",
+	} {
+		got := Credential{"office", now.Add(left)}.Warning(now)
+		if (got == "") != (want == "") || !strings.Contains(got, want) {
+			t.Errorf("%s: %q", left, got)
+		}
+	}
+	got := credentials([]VM{{Pool: "a", CredentialEnds: now}, {Pool: "a", CredentialEnds: now.Add(day)}, {Pool: "a"}, {Pool: "b"}})
+	if !slices.Equal(got, []Credential{{"a", now.Add(day)}}) {
+		t.Errorf("%+v", got)
+	}
+}

@@ -23,7 +23,7 @@ type Controller struct {
 	Drain     bool                                // finish what has begun, and begin nothing
 
 	last     map[string]string    // the last state that was logged, by VM UID
-	joinWait map[string]time.Time // when to try a failed join again, by VM UID
+	joinWait map[string]time.Time // when to try a failed join again, by VM UID and end of the credential
 	began    map[string]time.Time // when an update was first seen, by VM UID and version
 }
 
@@ -36,7 +36,8 @@ type view struct {
 	VM
 	device  *flightctl.Device
 	request *flightctl.Request
-	version string // what the fleet wants
+	version string    // what the fleet wants
+	ends    time.Time // of the pool's credential
 	problem string
 }
 
@@ -91,7 +92,7 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) {
 // must remember is in the Lease and in the labels of the device, so it can stop
 // at any point and go on after a restart. Without a report it saw nothing.
 func (c *Controller) Round(ctx context.Context) (*Report, error) {
-	views, gone, err := c.observe(ctx)
+	views, report, err := c.observe(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -123,10 +124,11 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 			c.Log.Info(state, "vm", v.Name, "pool", v.Pool, "detail", detail)
 		}
 	}
-	return &Report{Draining: c.Drain, Desktops: states, Gone: gone}, errors.Join(errs...)
+	report.Desktops = states
+	return report, errors.Join(errs...)
 }
 
-func (c *Controller) observe(ctx context.Context) ([]view, []Gone, error) {
+func (c *Controller) observe(ctx context.Context) ([]view, *Report, error) {
 	vms, err := c.Cluster.VMs(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing the desktops: %w", err)
@@ -152,10 +154,14 @@ func (c *Controller) observe(ctx context.Context) ([]view, []Gone, error) {
 	for _, vm := range vms {
 		boards[vm.BoardUUID]++
 	}
+	ends := map[string]time.Time{}
+	for _, cred := range credentials(vms) {
+		ends[cred.Pool] = cred.Ends
+	}
 	versions := map[string]string{}
 	views := make([]view, 0, len(vms))
 	for _, vm := range vms {
-		v := view{VM: vm}
+		v := view{VM: vm, ends: ends[vm.Pool]}
 		if _, ok := versions[vm.Fleet]; !ok {
 			version, err := c.Fleets.FleetVersion(ctx, vm.Fleet)
 			if err != nil && !errors.Is(err, flightctl.ErrNotFound) {
@@ -191,7 +197,7 @@ func (c *Controller) observe(ctx context.Context) ([]view, []Gone, error) {
 		}
 		views = append(views, v)
 	}
-	return views, gone, nil
+	return views, &Report{Draining: c.Drain, Gone: gone, Credentials: credentials(vms)}, nil
 }
 
 func (c *Controller) step(ctx context.Context, v view, busy map[string]int, broken map[string]string) (string, string, error) {
@@ -248,16 +254,21 @@ func (c *Controller) join(ctx context.Context, v view, busy map[string]int) (str
 			DevicePool: v.Pool, DeviceSpace: c.Namespace, DeviceVM: v.Name, DeviceVMUID: v.UID, DeviceUpdates: updates,
 		})
 	}
+	try, ended := v.UID+" "+v.ends.String(), !v.ends.IsZero() && !c.Now().Before(v.ends)
 	switch {
+	case ended && !v.ours():
+		return "not joined", Credential{v.Pool, v.ends}.Warning(c.Now()), nil
 	case v.taken():
 		return "not joined", "it asks when the person's desktop starts next", nil
 	case !v.ours():
-		if c.Now().Before(c.joinWait[v.UID]) {
+		if c.Now().Before(c.joinWait[try]) {
 			return "not joined", "it did not ask in time: is the agent in the image, and cloud-init on?", nil
 		}
 		return c.take(ctx, v, busy, "waits to join")
+	case ended:
+		return c.giveBack(ctx, v, "not joined")
 	case c.timedOut(v):
-		c.joinWait[v.UID] = c.Now().Add(time.Hour)
+		c.joinWait[try] = c.Now().Add(time.Hour)
 		return c.giveBack(ctx, v, "not joined")
 	case v.Stopped:
 		return "starting", "to join", c.Cluster.Start(ctx, v.Name)

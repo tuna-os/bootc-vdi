@@ -3,6 +3,9 @@ package kube
 import (
 	"encoding/base64"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -23,7 +26,7 @@ import (
 const objects = `
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
-metadata: {name: office-1, namespace: desks, uid: u1, labels: {corral.dev/vdi-pool: office, bootc-vdi.corral.dev/fleet: f}}
+metadata: {name: office-1, namespace: desks, uid: u1, labels: {corral.dev/vdi-pool: office, bootc-vdi.corral.dev/fleet: f}, annotations: {bootc-vdi.corral.dev/credential-ends: "2026-02-03T04:05:06Z"}}
 status: {printableStatus: Running}
 ---
 apiVersion: kubevirt.io/v1
@@ -85,10 +88,10 @@ func TestVMs(t *testing.T) {
 	}
 	one, two := got[0], got[1]
 	if !one.Ready || one.Stopped || one.BoardUUID != "abc" || one.Fleet != "f" ||
-		one.Lease == nil || one.Lease.Holder != "ben" || one.Lease.Ready != "v3" || one.Lease.Since.Year() != 2026 {
+		one.Lease == nil || one.Lease.Holder != "ben" || one.Lease.Ready != "v3" || one.Lease.Since.Year() != 2026 || one.CredentialEnds.Month() != time.February {
 		t.Errorf("%+v", one)
 	}
-	if two.Ready || !two.Stopped || two.Assigned != "ana" || two.Lease != nil {
+	if two.Ready || !two.Stopped || two.Assigned != "ana" || !two.CredentialEnds.IsZero() || two.Lease != nil {
 		t.Errorf("%+v", two)
 	}
 }
@@ -190,20 +193,34 @@ func TestJoinPatch(t *testing.T) {
 	vm := func(extra string) *unstructured.Unstructured {
 		return load(t, strings.Replace(member, "EXTRA", extra, 1))[0]
 	}
-	got, err := joinPatch(vm(""), "f", "s")
+	got, err := joinPatch(vm(""), "f", "s", time.Time{})
 	if err != nil || !strings.Contains(string(got), `"secretRef":{"name":"s"}`) || !strings.Contains(string(got), `"test","path":"/metadata/resourceVersion","value":"5"`) {
 		t.Errorf("%s %v", got, err)
 	}
-	got, err = joinPatch(vm(", {name: bootc-vdi-join, cloudInitNoCloud: {}}"), "f", "s")
+	got, err = joinPatch(vm(", {name: bootc-vdi-join, cloudInitNoCloud: {}}"), "f", "s", time.Time{})
 	if err != nil || strings.Contains(string(got), "volumes") {
 		t.Errorf("a second disk: %s %v", got, err)
 	}
-	if _, err = joinPatch(vm(", {name: own, cloudInitNoCloud: {}}"), "f", "s"); err == nil {
+	if _, err = joinPatch(vm(", {name: own, cloudInitNoCloud: {}}"), "f", "s", time.Time{}); err == nil {
 		t.Error("two cloud-init disks")
+	}
+	// The end date of the credential, on a VM with annotations and without.
+	ends := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	const add = `{"op":"add","path":"/metadata/annotations/bootc-vdi.corral.dev~1credential-ends","value":"2026-02-03T04:05:06Z"}`
+	if got, err = joinPatch(vm(""), "f", "s", ends); err != nil || !strings.Contains(string(got), `{"op":"add","path":"/metadata/annotations","value":{}},`+add) {
+		t.Errorf("%s %v", got, err)
+	}
+	old := vm("")
+	old.SetAnnotations(map[string]string{desk.AnnoCredentialEnds: "x"})
+	if got, err = joinPatch(old, "f", "s", ends); err != nil || !strings.Contains(string(got), add) || strings.Contains(string(got), `"value":{}}`) {
+		t.Errorf("%s %v", got, err)
+	}
+	if got, err = joinPatch(old, "f", "s", time.Time{}); err != nil || !strings.Contains(string(got), `"remove","path":"/metadata/annotations/bootc-vdi.corral.dev~1credential-ends"`) {
+		t.Errorf("an old date stays: %s %v", got, err)
 	}
 	ephemeral := vm("")
 	ephemeral.SetLabels(map[string]string{desk.LabelMode: "ephemeral"})
-	if _, err = joinPatch(ephemeral, "f", "s"); err == nil {
+	if _, err = joinPatch(ephemeral, "f", "s", time.Time{}); err == nil {
 		t.Error("joined a desktop that is made new each time")
 	}
 }
@@ -219,5 +236,52 @@ func TestUserData(t *testing.T) {
 	content, err := base64.StdEncoding.DecodeString(f.Content)
 	if err != nil || string(content) != "key: secret\n" || f.Permissions != "0600" || f.Path != "/etc/flightctl/config.yaml" {
 		t.Errorf("%+v %v", f, err)
+	}
+}
+
+// Runs the part of the user data that runs at each start, with a new credential.
+func TestNewCredentialAtNextStart(t *testing.T) {
+	dir := t.TempDir()
+	config, cert, log := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "agent.crt"), filepath.Join(dir, "log")
+	var o struct {
+		Bootcmd []string `json:"bootcmd"`
+	}
+	if err := yaml.Unmarshal([]byte(userData([]byte("key: new\n"))), &o); err != nil || len(o.Bootcmd) != 1 {
+		t.Fatalf("%+v %v", o, err)
+	}
+	script := strings.NewReplacer("/etc/flightctl/config.yaml", config, "/var/lib/flightctl/certs/agent.crt", cert).Replace(o.Bootcmd[0])
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\necho \"$@\" >>"+log+"\n"), 0o700); err != nil { //nolint:gosec // a script
+		t.Fatal(err)
+	}
+	start := func() (string, string) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil || len(out) > 0 {
+			t.Fatalf("%s %v", out, err)
+		}
+		got, _ := os.ReadFile(config)
+		calls, _ := os.ReadFile(log)
+		return string(got), string(calls)
+	}
+	if got, calls := start(); got != "" || calls != "" {
+		t.Errorf("the first start is for write_files: %q %q", got, calls)
+	}
+	if err := os.WriteFile(config, []byte("key: old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second start changes nothing
+		if got, calls := start(); got != "key: new\n" || calls != "--no-block try-restart flightctl-agent.service\n" {
+			t.Errorf("%q %q", got, calls)
+		}
+	}
+	if info, err := os.Stat(config); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("%v %v", info, err)
+	}
+	if err := errors.Join(os.WriteFile(cert, nil, 0o600), os.WriteFile(config, []byte("key: old\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := start(); got != "key: old\n" {
+		t.Error("changed a desktop that has joined")
 	}
 }

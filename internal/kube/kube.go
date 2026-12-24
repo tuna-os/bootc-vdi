@@ -82,6 +82,7 @@ func toVM(o *unstructured.Unstructured) desk.VM {
 	if vm.Assigned == "" {
 		vm.Assigned = labels[desk.LabelAssigned]
 	}
+	vm.CredentialEnds, _ = time.Parse(time.RFC3339, notes[desk.AnnoCredentialEnds]) //nolint:errcheck // zero is not known
 	return vm
 }
 

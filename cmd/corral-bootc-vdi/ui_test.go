@@ -41,6 +41,16 @@ func TestDocuments(t *testing.T) {
 	if got := text(t, desktopsPage(gone, now)); !strings.Contains(got, `"office","office-3","VM deleted","","its device abc is left`) {
 		t.Error(got)
 	}
+	soon := map[string]kube.Status{"desks": {Time: now, Report: desk.Report{
+		Desktops:    []desk.State{{VM: "office-1", Pool: "office", State: "up to date"}},
+		Credentials: []desk.Credential{{Pool: "office", Ends: now.Add(48 * time.Hour)}, {Pool: "lab", Ends: now.Add(9999 * time.Hour)}},
+	}}}
+	if got := text(t, poolsWidget(soon, now)); !strings.Contains(got, `"1 of 1 up to date, credential ends 2026-01-03","state":"warn"`) {
+		t.Error(got)
+	}
+	if got := desktopsPage(soon, now).Rows.([][]string); len(got) != 2 || got[0][0] != "office" || !strings.Contains(got[0][4], "in 2 days") {
+		t.Errorf("%q", got)
+	}
 	later := now.Add(time.Hour)
 	if got := text(t, poolsWidget(all, later)); !strings.Contains(got, "Is it running?") {
 		t.Error(got)

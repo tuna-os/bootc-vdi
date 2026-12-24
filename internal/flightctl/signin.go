@@ -1,6 +1,8 @@
 package flightctl
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -67,4 +69,32 @@ func SignIn(file string, now time.Time) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// CredentialEnds is the end date of the certificate in an agent's configuration
+// from `flightctl certificate request`. It is zero when the certificate is not
+// in it, but in a file of the image.
+func CredentialEnds(agentConfig []byte) (time.Time, error) {
+	var f struct {
+		Enrollment struct {
+			Authentication struct {
+				Certificate []byte `json:"client-certificate-data"`
+			} `json:"authentication"`
+		} `json:"enrollment-service"`
+	}
+	if err := yaml.Unmarshal(agentConfig, &f); err != nil {
+		return time.Time{}, fmt.Errorf("this is not an agent's configuration: %w", err)
+	}
+	if len(f.Enrollment.Authentication.Certificate) == 0 {
+		return time.Time{}, nil
+	}
+	block, _ := pem.Decode(f.Enrollment.Authentication.Certificate)
+	if block == nil {
+		return time.Time{}, errors.New("the certificate in the agent's configuration is not PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("the certificate in the agent's configuration: %w", err)
+	}
+	return cert.NotAfter.UTC(), nil
 }

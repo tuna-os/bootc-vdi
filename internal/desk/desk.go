@@ -9,6 +9,8 @@ package desk
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +35,10 @@ const (
 
 	// LabelFleet is on a VM that should be in Flight Control.
 	LabelFleet = "bootc-vdi.corral.dev/fleet"
+
+	// AnnoCredentialEnds is on the same VM: when the credential of its pool ends.
+	// The controller may not read the Secret that has the credential.
+	AnnoCredentialEnds = "bootc-vdi.corral.dev/credential-ends"
 
 	// On the device. Only a device with DeviceUpdates=on is in the fleet.
 	DevicePool    = "corral.dev/pool"
@@ -60,6 +66,7 @@ type VM struct {
 	Ready                  bool   // it has a running instance
 	BoardUUID              string // of the running instance
 	Lease                  *Lease
+	CredentialEnds         time.Time // zero: not known
 }
 
 func (v VM) ours() bool { return v.Lease != nil && v.Lease.Holder == Holder }
@@ -116,7 +123,47 @@ type State struct {
 type Report struct {
 	Draining bool    `json:"draining,omitempty"`
 	Desktops []State `json:"desktops"`
-	Gone     []Gone  `json:"gone,omitempty"`
+	// Credentials has those pools whose end date is known.
+	Credentials []Credential `json:"credentials,omitempty"`
+	Gone        []Gone       `json:"gone,omitempty"`
+}
+
+// Credential is what new desktops of a pool join with.
+type Credential struct {
+	Pool string    `json:"pool"`
+	Ends time.Time `json:"ends"`
+}
+
+const newCredential = "corral bootc-vdi join with a new one replaces it"
+
+// Warning is empty while the credential is valid for 30 days or more.
+func (c Credential) Warning(now time.Time) string {
+	left := c.Ends.Sub(now)
+	switch day := c.Ends.UTC().Format(time.DateOnly); {
+	case left <= 0:
+		return "the credential of pool " + c.Pool + " ended on " + day + ", so new desktops cannot join: " + newCredential
+	case left < 30*24*time.Hour:
+		return fmt.Sprintf("the credential of pool %s ends on %s, in %d days: %s", c.Pool, day, int(left.Hours()/24), newCredential)
+	}
+	return ""
+}
+
+// credentials has the end date for each pool. join writes it on each VM, so
+// after a join that stopped in the middle the latest one is right.
+func credentials(vms []VM) []Credential {
+	var out []Credential
+	for _, vm := range vms {
+		if vm.CredentialEnds.IsZero() {
+			continue
+		}
+		i := slices.IndexFunc(out, func(c Credential) bool { return c.Pool == vm.Pool })
+		if i < 0 {
+			out = append(out, Credential{vm.Pool, vm.CredentialEnds})
+		} else if vm.CredentialEnds.After(out[i].Ends) {
+			out[i].Ends = vm.CredentialEnds
+		}
+	}
+	return out
 }
 
 // Gone is a device in Flight Control whose VM was deleted.
