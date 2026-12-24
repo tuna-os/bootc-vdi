@@ -82,7 +82,9 @@ the request has the UUID of the board, and KubeVirt sets that UUID. So it knows
 which VM asks:
 
 1. An admin gets one enrollment credential for each pool, with an end date.
-   `corral bootc-vdi join` puts it in a Secret beside the pool's VMs.
+   `corral bootc-vdi join` puts it in a Secret beside the pool's VMs, and writes
+   the end date on the VMs. The controller may not read Secrets, but it reads the
+   VMs already. After that date it starts no desktop to join, and says why.
 2. The controller starts a free VM, and its agent asks to join.
 3. The controller looks for a VM of the pool with that UUID which has not joined
    yet. Only then it approves. It sets the labels, among them the UID of the VM,
@@ -143,6 +145,11 @@ updates although a person has kept it for weeks, is not built.
 The controller keeps nothing in memory that it needs: the Lease and the labels of
 the device say where it was, so it can restart at any time.
 
+A controller that goes away must not leave a desktop in the middle of this.
+`corral bootc-vdi uninstall` first tells it to finish what it has begun and to
+take no more desktops, and removes it when the labels are off and the claims are
+back.
+
 ### 4. A desktop that is made new each time
 
 Some pools give a fresh desktop for each session. Such a VM lives for hours. If
@@ -177,6 +184,14 @@ from Git, as Flight Control intends. The plugin never writes to a fleet.
 In the dashboard, the plugin's page **Desktop images** shows for each desktop its
 image and what it waits for, failures first. The controller writes that to a
 ConfigMap, so neither Corral nor its users need an account in Flight Control.
+
+A deleted VM leaves its device in Flight Control. The controller finds it by the
+UID of the VM in the device's label, and has no right to delete it. An admin does
+that with `corral bootc-vdi clean` and their own account. The command takes only
+devices that the controller of the same cluster has reported. With a kubeconfig
+for another cluster, all desktops would look deleted. It assumes that one cluster
+uses a Flight Control: a second one with the same namespace would see the devices
+of the first as left over.
 
 ## The computers on the desks
 

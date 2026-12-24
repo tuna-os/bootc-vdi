@@ -318,7 +318,7 @@ pool() {
   desks status
 
   say "A new credential"
-  desks status 2>&1 >/dev/null | grep -q "the credential of pool $POOL ends on" || fail "no warning that the credential ends in a day"
+  grep -q "the credential of pool $POOL ends on" <<<"$(desks status 2>&1 >/dev/null)" || fail "no warning that the credential ends in a day"
   ok "status warns that the credential ends"
   credential 365
   until_ok 60 "the new credential replaces it" lasts 300
