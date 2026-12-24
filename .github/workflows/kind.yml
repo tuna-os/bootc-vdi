@@ -70,4 +70,7 @@ jobs:
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
           kubectl -n desks logs -l kubevirt.io=virt-launcher -c guest-console-log --tail=400 --prefix
           kubectl -n bootc-vdi logs deployment/bootc-vdi --tail=300
+          kubectl -n bootc-vdi get configmap bootc-vdi-status -o jsonpath='{.data}'
+          XDG_CONFIG_HOME="$HOME/.cache/bootc-vdi-kind/config" "$HOME/.cache/bootc-vdi-kind/bin/flightctl" get devices -o json |
+            jq -c '.items[] | {metadata: (.metadata | {name, labels, annotations}), spec, status: (.status | {conditions, config, os, updated, summary, lastSeen})}'
           kubectl -n flightctl logs -l flightctl.service=flightctl-api --tail=80 --prefix

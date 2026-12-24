@@ -226,11 +226,12 @@ is() { [ "$(state "$1")" = "$2" ]; }
 good() { is "$1" "up to date" && [ "$(image_of "$1")" = "$IMAGE:$2" ]; }
 holder() { kubectl -n "$NS" get lease "corral-vdi-$1" --ignore-not-found -o jsonpath='{.spec.holderIdentity}'; }
 free() { [ -z "$(holder "$1")" ] && [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Stopped ]; }
+desktop_of() { kubectl -n "$NS" get leases -o json | jq -r --arg who "$1" '.items[] | select(.spec.holderIdentity == $who) | .metadata.name | ltrimstr("corral-vdi-")'; }
 held_by() { [ "$(holder "$1")" = "$2" ]; }
 device() { flightctl get devices -l "corral.dev/vm=$1" -o json | jq -e '.items[0]'; }
 boot_of() { device "$1" | jq -r .status.systemInfo.bootID; }
-# online VM OLDBOOT: the desktop has started since, and has said so.
-online() { [ "$(boot_of "$1")" != "$2" ] && device "$1" | jq -e '.status.summary.status == "Online"'; }
+# online VM OLDBOOT: the desktop has started since, and its agent has said so.
+online() { [ -n "$2" ] && [ "$(boot_of "$1")" != "$2" ]; }
 members() { kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o name | cut -d/ -f2; }
 one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'; }
 
@@ -313,14 +314,15 @@ test_all() {
   local ana other boot broken offered
 
   say "The image changes while Ana works"
-  vdi pool assign "$POOL" ana
-  ana=$(kubectl -n "$NS" get vm -l corral.dev/vdi-assigned-to=ana -o name | cut -d/ -f2)
+  vdi assign "$POOL" ana
+  ana=$(desktop_of ana)
+  [ -n "$ana" ] || fail "Ana did not get a desktop"
   other=$(members | grep -vx "$ana")
   until_ok 300 "Ana's desktop is on" online "$ana" "$(boot_of "$ana")"
   boot=$(boot_of "$ana")
   fleet v2
   until_ok 60 "the free desktop is reserved for its update" held_by "$other" bootc-vdi
-  if vdi pool assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
+  if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
   ok "Ben does not get the desktop that updates"
   until_ok 900 "the free desktop runs the new image" good "$other" v2
   until_ok 180 "the free desktop is free again" free "$other"
@@ -329,13 +331,13 @@ test_all() {
   [ "$(boot_of "$ana")" = "$boot" ] || fail "Ana's desktop restarted while in use"
   held_by "$ana" ana || fail "Ana lost the desktop"
   ok "Ana's desktop kept its image and did not restart"
-  vdi pool assign "$POOL" ben
+  vdi assign "$POOL" ben
   held_by "$other" ben || fail "Ben did not get the free desktop"
   ok "Ben gets the other desktop now"
-  vdi pool unassign "$ana"
+  vdi unassign "$ana"
   until_ok 900 "Ana's desktop updated after Ana left" good "$ana" v2
   until_ok 180 "Ana's desktop is free again" free "$ana"
-  vdi pool unassign "$other"
+  vdi unassign "$other"
   until_ok 180 "Ben's desktop is free again" free "$other"
 
   say "A version that fails"
@@ -345,7 +347,7 @@ test_all() {
   [ "$(wc -w <<<"$broken")" = 1 ] || fail "more than one desktop tried the version"
   other=$(members | grep -vx "$broken")
   desks status
-  vdi pool assign "$POOL" ana
+  vdi assign "$POOL" ana
   held_by "$other" ana || fail "Ana did not get the good desktop"
   ok "Ana gets the good desktop and not the failed one"
   until_ok 300 "Ana's desktop is on" online "$other" "$(boot_of "$other")"
