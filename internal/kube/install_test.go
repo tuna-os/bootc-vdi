@@ -1,0 +1,128 @@
+package kube
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const installation = `
+apiVersion: v1
+kind: Service
+metadata: {name: flightctl-api, namespace: fc}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: other, namespace: elsewhere}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: flightctl-ca-bundle, namespace: fc}
+data: {ca-bundle.crt: Q0E=}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: desks}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: bootc-vdi, namespace: fc}
+subjects: [{kind: ServiceAccount, name: bootc-vdi, namespace: home}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: bootc-vdi, namespace: desks}
+subjects: [{kind: ServiceAccount, name: bootc-vdi, namespace: home}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: bootc-vdi, namespace: else}
+subjects: [{kind: User, name: bootc-vdi}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: bootc-vdi, namespace: home, generation: 2}
+status: {observedGeneration: 2, replicas: 1, updatedReplicas: 1, availableReplicas: 1}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: bootc-vdi-status, namespace: home}
+data: {desks: '{"time":"2026-01-01T00:00:00Z"}'}
+`
+
+func TestFindsFlightControl(t *testing.T) {
+	c := clusterOf(t, installation)
+	ns, err := c.FindFlightControl(t.Context())
+	if err != nil || ns != "fc" {
+		t.Fatalf("%q %v", ns, err)
+	}
+	if ca, err := c.FlightControlCA(t.Context(), ns); err != nil || ca != "CA" {
+		t.Errorf("%q %v", ca, err)
+	}
+	if _, err := c.FlightControlCA(t.Context(), "desks"); err == nil {
+		t.Error("a CA from nowhere")
+	}
+	two := clusterOf(t, installation+"---\napiVersion: v1\nkind: Service\nmetadata: {name: flightctl-api, namespace: fc2}\n")
+	if _, err := two.FindFlightControl(t.Context()); err == nil || !strings.Contains(err.Error(), "fc2") {
+		t.Errorf("chose one of two: %v", err)
+	}
+	if _, err := cluster(t).FindFlightControl(t.Context()); err == nil {
+		t.Error("found none, and no error")
+	}
+}
+
+func TestInstalled(t *testing.T) {
+	c := clusterOf(t, installation)
+	got, err := c.Installed(t.Context())
+	if want := map[string][]string{"home": {"desks", "fc"}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("%v %v", got, err)
+	}
+	if err := c.HasNamespaces(t.Context(), []string{"desks"}); err != nil {
+		t.Error(err)
+	}
+	if err := c.HasNamespaces(t.Context(), []string{"desks", "typo"}); err == nil || !strings.Contains(err.Error(), "typo") {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestWorks(t *testing.T) {
+	c := clusterOf(t, installation)
+	works := func(spaces ...string) bool {
+		t.Helper()
+		ok, err := c.Works(t.Context(), "home", spaces, map[string]Status{"desks": {Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if works("desks") {
+		t.Error("an old look is no proof")
+	}
+	if err := c.Publisher("home")(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if works("desks") {
+		t.Error("the time is the same")
+	}
+	c.now = func() time.Time { return time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC) }
+	if err := c.Publisher("home")(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !works("desks") || works("desks", "labs") {
+		t.Error("it looked at desks, and not at labs")
+	}
+	o, err := c.dyn.Resource(deployments).Namespace("home").Get(t.Context(), "bootc-vdi", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.SetGeneration(3) // changed, and the old Pod still runs
+	if _, err := c.dyn.Resource(deployments).Namespace("home").Update(t.Context(), o, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if works("desks") {
+		t.Error("the old controller is no proof")
+	}
+}

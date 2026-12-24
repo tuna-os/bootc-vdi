@@ -60,7 +60,7 @@ func (c *Cluster) Publisher(home string) func(context.Context, []desk.State) err
 func (c *Cluster) ReadStatus(ctx context.Context, home string) (map[string]Status, error) {
 	o, err := c.dyn.Resource(configMaps).Namespace(home).Get(ctx, StatusName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("the controller is not installed in namespace %s: see deploy/", home)
+		return nil, fmt.Errorf("the controller is not installed in namespace %s: run corral bootc-vdi install", home)
 	}
 	if err != nil {
 		return nil, err

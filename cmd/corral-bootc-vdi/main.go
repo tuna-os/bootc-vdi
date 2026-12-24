@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -29,7 +30,7 @@ func metadata() map[string]any {
 		"api": "corral.plugin/v1", "name": "bootc-vdi", "version": version,
 		"description":       "Desktops join Flight Control, and update while nobody uses them",
 		"capabilities":      []string{"cli-command"},
-		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "approve and label devices in Flight Control"},
+		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control"},
 		"supportedBackends": []string{"kubevirt"},
 		"ui": map[string]any{
 			"widgets":  []map[string]string{{"id": "pools", "title": "Desktop updates", "icon": "desktop", "command": "ui pools", "refresh": "30s"}},
@@ -39,8 +40,17 @@ func metadata() map[string]any {
 }
 
 type options struct {
-	namespace, context, home string
-	fc                       flightctl.Config
+	namespaces    []string
+	context, home string
+	fc            flightctl.Config
+}
+
+// connect is for commands that work on the pools of one namespace.
+func (o *options) connect() (*kube.Cluster, error) {
+	if len(o.namespaces) != 1 {
+		return nil, errors.New("name one namespace with --namespace")
+	}
+	return kube.Connect(o.context, o.namespaces[0])
 }
 
 func root() *cobra.Command {
@@ -50,10 +60,10 @@ func root() *cobra.Command {
 		Short: "Desktops join Flight Control, and update while nobody uses them",
 	}
 	f := c.PersistentFlags()
-	f.StringVarP(&o.namespace, "namespace", "n", "corral-vms", "Namespace of the pools")
+	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), uiCmd(o))
 	return c
 }
 
@@ -79,7 +89,7 @@ desktop, lets it in and stops it again. Run join again after the pool grew.`,
 			if len(data) == 0 {
 				return fmt.Errorf("%s is empty", config)
 			}
-			cluster, err := kube.Connect(o.context, o.namespace)
+			cluster, err := o.connect()
 			if err != nil {
 				return err
 			}
@@ -108,22 +118,31 @@ func runCmd(o *options) *cobra.Command {
 		Use: "run", Args: cobra.NoArgs,
 		Short: "Run the controller (deploy/ runs this in the cluster)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if parallel < 1 || timeout <= 0 || every <= 0 {
-				return errors.New("--parallel, --timeout and --every must be more than 0")
-			}
-			cluster, err := kube.Connect(o.context, o.namespace)
-			if err != nil {
-				return err
+			if parallel < 1 || timeout <= 0 || every <= 0 || len(o.namespaces) == 0 {
+				return errors.New("--parallel, --timeout and --every must be more than 0, and --namespace not empty")
 			}
 			fleets, err := flightctl.New(o.fc)
 			if err != nil {
 				return err
 			}
-			controller := &desk.Controller{
-				Cluster: cluster, Fleets: fleets, Namespace: o.namespace, Parallel: parallel, Timeout: timeout,
-				Now: time.Now, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)), Publish: cluster.Publisher(o.home),
+			log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+			controllers := make([]*desk.Controller, 0, len(o.namespaces))
+			for _, ns := range o.namespaces {
+				cluster, err := kube.Connect(o.context, ns)
+				if err != nil {
+					return err
+				}
+				controllers = append(controllers, &desk.Controller{
+					Cluster: cluster, Fleets: fleets, Namespace: ns, Parallel: parallel, Timeout: timeout,
+					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home),
+				})
 			}
-			return controller.Run(cmd.Context(), every)
+			var all sync.WaitGroup
+			for _, c := range controllers {
+				all.Go(func() { c.Run(cmd.Context(), every) })
+			}
+			all.Wait()
+			return nil
 		},
 	}
 	c.Flags().StringVar(&o.fc.Server, "server", os.Getenv("FLIGHTCTL_SERVER"), "Address of Flight Control, https://…")
@@ -136,7 +155,7 @@ func runCmd(o *options) *cobra.Command {
 }
 
 func (o *options) status(ctx context.Context) (map[string]kube.Status, error) {
-	cluster, err := kube.Connect(o.context, o.namespace)
+	cluster, err := kube.Connect(o.context, "")
 	if err != nil {
 		return nil, err
 	}
@@ -153,9 +172,12 @@ func statusCmd(o *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			s, ok := all[o.namespace]
+			if len(o.namespaces) != 1 {
+				return errors.New("name one namespace with --namespace")
+			}
+			s, ok := all[o.namespaces[0]]
 			if !ok {
-				return fmt.Errorf("no controller has looked at namespace %s yet", o.namespace)
+				return fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
 			}
 			if asJSON {
 				return json.NewEncoder(os.Stdout).Encode(s)
@@ -180,7 +202,7 @@ func updateCmd(o *options) *cobra.Command {
 		Use: "update-now DESKTOP", Args: cobra.ExactArgs(1),
 		Short: "Update a desktop now, although a person has it. It restarts",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cluster, err := kube.Connect(o.context, o.namespace)
+			cluster, err := o.connect()
 			if err != nil {
 				return err
 			}

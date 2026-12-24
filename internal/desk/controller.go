@@ -49,7 +49,7 @@ func (v view) on() bool     { return v.label(DeviceUpdates) == "on" }
 func (v view) failed() bool { return v.version != "" && v.label(DeviceFailed) == v.version }
 
 // Run works until ctx ends.
-func (c *Controller) Run(ctx context.Context, every time.Duration) error {
+func (c *Controller) Run(ctx context.Context, every time.Duration) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -62,7 +62,7 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) error {
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-tick.C:
 		}
 	}
@@ -111,9 +111,6 @@ func (c *Controller) observe(ctx context.Context) ([]view, error) {
 	vms, err := c.Cluster.VMs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing the desktops: %w", err)
-	}
-	if len(vms) == 0 {
-		return nil, nil
 	}
 	devices, err := c.Fleets.Devices(ctx, DeviceSpace+"="+c.Namespace)
 	if err != nil {

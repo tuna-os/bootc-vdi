@@ -59,12 +59,18 @@ func load(t *testing.T, text string) []*unstructured.Unstructured {
 
 func cluster(t *testing.T) *Cluster {
 	t.Helper()
+	return clusterOf(t, objects)
+}
+
+func clusterOf(t *testing.T, objects string) *Cluster {
+	t.Helper()
 	var objs []runtime.Object
 	for _, o := range load(t, objects) {
 		objs = append(objs, o)
 	}
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		vms: "VirtualMachineList", instances: "VirtualMachineInstanceList", configMaps: "ConfigMapList", leases: "LeaseList", secrets: "SecretList",
+		services: "ServiceList", bindings: "RoleBindingList", deployments: "DeploymentList", namespaces: "NamespaceList",
 	}, objs...)
 	return &Cluster{ns: "desks", dyn: client, now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }}
 }
