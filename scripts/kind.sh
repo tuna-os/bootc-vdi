@@ -104,6 +104,10 @@ corral_tools() {
   (cd "$dir" && export GOTOOLCHAIN=auto && go build -o "$WORK/bin/corral" . &&
     go build -tags bootc -o "$CORRAL_PLUGIN_DIR/" ./cmd/corral-bootc ./cmd/corral-vdi)
   (cd "$ROOT" && CGO_ENABLED=0 go build -o "$CORRAL_PLUGIN_DIR/" ./cmd/corral-bootc-vdi)
+  # Corral starts and stops VMs with it.
+  curl -fsSL -o "$WORK/bin/virtctl" \
+    "https://github.com/kubevirt/kubevirt/releases/download/$KUBEVIRT_VERSION/virtctl-$KUBEVIRT_VERSION-linux-amd64"
+  chmod +x "$WORK/bin/virtctl"
   corral context add test --backend kubevirt --context "kind-$CLUSTER"
   corral context use test
 }
