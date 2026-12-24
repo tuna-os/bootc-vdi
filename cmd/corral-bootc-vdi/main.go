@@ -63,7 +63,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), uiCmd(o))
 	return c
 }
 
@@ -113,6 +113,7 @@ desktop, lets it in and stops it again. Run join again after the pool grew.`,
 
 func runCmd(o *options) *cobra.Command {
 	var parallel int
+	var drain bool
 	var timeout, every time.Duration
 	c := &cobra.Command{
 		Use: "run", Args: cobra.NoArgs,
@@ -134,7 +135,7 @@ func runCmd(o *options) *cobra.Command {
 				}
 				controllers = append(controllers, &desk.Controller{
 					Cluster: cluster, Fleets: fleets, Namespace: ns, Parallel: parallel, Timeout: timeout,
-					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home),
+					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home), Drain: drain,
 				})
 			}
 			var all sync.WaitGroup
@@ -149,6 +150,7 @@ func runCmd(o *options) *cobra.Command {
 	c.Flags().StringVar(&o.fc.CAFile, "ca-file", os.Getenv("FLIGHTCTL_CA_FILE"), "Its CA certificate (default: the system's)")
 	c.Flags().StringVar(&o.fc.TokenFile, "token-file", os.Getenv("FLIGHTCTL_TOKEN_FILE"), "File with the token for it")
 	c.Flags().IntVar(&parallel, "parallel", 2, "Desktops of a pool that may join or update at once")
+	c.Flags().BoolVar(&drain, "drain", false, "Finish what has begun, and begin nothing. uninstall sets this")
 	c.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "Longest time for one update")
 	c.Flags().DurationVar(&every, "every", 10*time.Second, "Time between two looks at the desktops")
 	return c

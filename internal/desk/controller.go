@@ -19,7 +19,8 @@ type Controller struct {
 	Timeout   time.Duration // for one join or one update
 	Now       func() time.Time
 	Log       *slog.Logger
-	Publish   func(context.Context, []State) error // may be nil
+	Publish   func(context.Context, Report) error // may be nil
+	Drain     bool                                // finish what has begun, and begin nothing
 
 	last     map[string]string    // the last state that was logged, by VM UID
 	joinWait map[string]time.Time // when to try a failed join again, by VM UID
@@ -48,14 +49,32 @@ func (v view) label(key string) string {
 func (v view) on() bool     { return v.label(DeviceUpdates) == "on" }
 func (v view) failed() bool { return v.version != "" && v.label(DeviceFailed) == v.version }
 
+// busy is State.Busy. A desktop that failed stays reserved without us, and one
+// with a problem waits for an admin.
+func (v view) busy() bool {
+	switch {
+	case v.problem != "":
+		return false
+	case v.on():
+		return true
+	case v.taken():
+		return false
+	case v.failed():
+		return !v.ours() || !v.Stopped
+	case v.ours():
+		return true
+	}
+	return v.device != nil && v.device.Pending() && v.device.TemplateVersion() != v.version
+}
+
 // Run works until ctx ends.
 func (c *Controller) Run(ctx context.Context, every time.Duration) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		states, err := c.Round(ctx)
-		if states != nil && c.Publish != nil {
-			err = errors.Join(err, c.Publish(ctx, states))
+		report, err := c.Round(ctx)
+		if report != nil && c.Publish != nil {
+			err = errors.Join(err, c.Publish(ctx, *report))
 		}
 		if err != nil && ctx.Err() == nil {
 			c.Log.Error("round", "error", err)
@@ -70,8 +89,8 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) {
 
 // Round looks at every desktop and takes at most one step for each. All that it
 // must remember is in the Lease and in the labels of the device, so it can stop
-// at any point and go on after a restart.
-func (c *Controller) Round(ctx context.Context) ([]State, error) {
+// at any point and go on after a restart. Without a report it saw nothing.
+func (c *Controller) Round(ctx context.Context) (*Report, error) {
 	views, err := c.observe(ctx)
 	if err != nil {
 		return nil, err
@@ -94,7 +113,7 @@ func (c *Controller) Round(ctx context.Context) ([]State, error) {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", v.Name, err))
 		}
-		s := State{VM: v.Name, Pool: v.Pool, State: state, Detail: detail}
+		s := State{VM: v.Name, Pool: v.Pool, State: state, Detail: detail, Busy: v.busy()}
 		if v.device != nil {
 			s.Image = v.device.Status.OS.Image
 		}
@@ -104,7 +123,7 @@ func (c *Controller) Round(ctx context.Context) ([]State, error) {
 			c.Log.Info(state, "vm", v.Name, "pool", v.Pool, "detail", detail)
 		}
 	}
-	return states, errors.Join(errs...)
+	return &Report{Draining: c.Drain, Desktops: states}, errors.Join(errs...)
 }
 
 func (c *Controller) observe(ctx context.Context) ([]view, error) {
@@ -193,6 +212,9 @@ func (c *Controller) step(ctx context.Context, v view, busy map[string]int, brok
 
 // take gets the Lease, or says why not.
 func (c *Controller) take(ctx context.Context, v view, busy map[string]int, state string) (string, string, error) {
+	if c.Drain {
+		return state, "the controller is being removed", nil
+	}
 	if busy[v.Pool] >= max(c.Parallel, 1) {
 		return state, "for its turn", nil
 	}
@@ -210,7 +232,10 @@ func (c *Controller) timedOut(v view) bool {
 
 // join lets a new desktop into Flight Control. A free one is started for it.
 func (c *Controller) join(ctx context.Context, v view, busy map[string]int) (string, string, error) {
-	if v.request != nil && v.Ready && (v.ours() || v.taken()) {
+	if c.Drain && v.ours() {
+		return c.giveBack(ctx, v, "not joined")
+	}
+	if v.request != nil && v.Ready && (v.ours() || v.taken()) && !c.Drain {
 		updates := "on" // take the fleet's version now, before a person gets it
 		if !v.ours() {
 			updates = "off"
@@ -305,6 +330,14 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 			return "updating", "to version " + v.version, c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
 		}
 		return c.giveBack(ctx, v, "up to date")
+	case c.Drain && v.taken():
+		// Nobody will be there to hear a yes.
+		if v.Lease != nil && v.Lease.Ready != "" {
+			return "update waits", "", c.Cluster.Offer(ctx, v.VM, "")
+		}
+		return "update waits", "the controller is being removed", nil
+	case c.Drain && v.ours() && !v.device.Pending() && v.device.Metadata.Owner == "":
+		return c.giveBack(ctx, v, "update waits") // its update has not begun
 	case v.taken():
 		if v.said(v.version) {
 			return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)

@@ -104,6 +104,15 @@ type State struct {
 	State  string `json:"state"`
 	Detail string `json:"detail,omitempty"`
 	Image  string `json:"image,omitempty"`
+	// Busy means that the controller has not finished with this desktop: if it
+	// went away now, the desktop would stay reserved, or restart under a person.
+	Busy bool `json:"busy,omitempty"`
+}
+
+// Report is what one round found.
+type Report struct {
+	Draining bool    `json:"draining,omitempty"`
+	Desktops []State `json:"desktops"`
 }
 
 func sameUUID(a, b string) bool { return a != "" && strings.EqualFold(a, b) }

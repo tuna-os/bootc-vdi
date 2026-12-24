@@ -2,6 +2,7 @@ package kube
 
 import (
 	"encoding/base64"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -143,19 +144,19 @@ func TestStatus(t *testing.T) {
 		t.Error("read a status that does not exist")
 	}
 	publish := c.Publisher("home")
-	states := []desk.State{{VM: "office-1", Pool: "office", State: "up to date"}}
-	if err := publish(t.Context(), states); err == nil {
+	report := desk.Report{Desktops: []desk.State{{VM: "office-1", Pool: "office", State: "up to date"}}}
+	if err := publish(t.Context(), report); err == nil {
 		t.Error("the failure was lost")
 	}
 	o := load(t, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: bootc-vdi-status, namespace: home}")[0]
 	if _, err := c.dyn.Resource(configMaps).Namespace("home").Create(t.Context(), o, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := publish(t.Context(), states); err != nil {
+	if err := publish(t.Context(), report); err != nil {
 		t.Fatal(err)
 	}
 	got, err := c.ReadStatus(t.Context(), "home")
-	if err != nil || len(got["desks"].Desktops) != 1 || got["desks"].Desktops[0] != states[0] || got["desks"].Time.Year() != 2026 {
+	if err != nil || !reflect.DeepEqual(got["desks"].Report, report) || got["desks"].Time.Year() != 2026 {
 		t.Fatalf("%+v %v", got, err)
 	}
 }

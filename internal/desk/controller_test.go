@@ -27,11 +27,12 @@ type world struct {
 	silent  bool            // agents do not ask to join
 	leases  int
 	stopErr error
-	hit     []string // people whose desktop restarted without their word
+	yes     map[string]string // the last version that a person said yes to, by Lease
+	hit     []string          // people whose desktop restarted without their word
 }
 
 func newWorld(t *testing.T, n int) (*world, *Controller) {
-	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}}
+	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}, yes: map[string]string{}}
 	for i := range n {
 		w.vms = append(w.vms, &VM{Name: fmt.Sprintf("office-%d", i+1), UID: fmt.Sprintf("uid-%d", i+1), Pool: "office", Fleet: "office", Stopped: true})
 	}
@@ -170,6 +171,9 @@ func (w *world) ask(name, uuid string) {
 func (w *world) live() {
 	w.now = w.now.Add(time.Minute)
 	for _, v := range w.vms {
+		if v.Lease != nil && v.Lease.Now != "" {
+			w.yes[v.Lease.Version] = v.Lease.Now
+		}
 		d := w.device(v)
 		if d == nil {
 			if v.Ready && !w.silent && !w.asked(v) {
@@ -193,7 +197,7 @@ func (w *world) live() {
 		if !v.Ready || given == "" || d.Status.Config.RenderedVersion == given {
 			continue
 		}
-		if v.taken() && !v.said(given) {
+		if v.taken() && w.yes[v.Lease.Version] != given {
 			w.hit = append(w.hit, fmt.Sprintf("%s of %s: given %s, fleet %s, lease %+v, failed %q, on %s", v.Name, v.Lease.Holder, given, w.version, *v.Lease, d.Metadata.Labels[DeviceFailed], d.Metadata.Labels[DeviceUpdates]))
 		}
 		d.Status.Conditions = nil
@@ -228,10 +232,11 @@ func (w *world) rounds(c *Controller, n int) []State {
 	w.t.Helper()
 	var states []State
 	for range n {
-		var err error
-		if states, err = c.Round(context.Background()); err != nil {
+		report, err := c.Round(context.Background())
+		if err != nil {
 			w.t.Fatal(err)
 		}
+		states = report.Desktops
 		w.live()
 	}
 	if len(w.hit) > 0 {
@@ -473,6 +478,90 @@ func TestPersonSeesTheUpdateThatWaits(t *testing.T) {
 // People come and go, versions change and the controller restarts, all at
 // random. Nobody's desktop may restart, and at the end all are up to date.
 func TestRandomDays(t *testing.T) {
+	randomDays(t, func(seed uint64, w *world, c *Controller) {
+		w.version = "last"
+		w.leave()
+		for _, s := range w.rounds(c, 200) {
+			if s.State != "up to date" || s.Image != "desk:last" {
+				t.Fatalf("seed %d: %+v", seed, s)
+			}
+		}
+	})
+}
+
+// leave ends the claims of all persons.
+func (w *world) leave() {
+	for _, v := range w.vms {
+		if v.taken() {
+			_ = w.Stop(w.t.Context(), v.Name)
+			v.Lease = nil
+		}
+	}
+}
+
+// A controller that is being removed finishes what it has begun. After it is
+// gone, no desktop restarts, and only those with a bad version stay reserved.
+func TestDrain(t *testing.T) {
+	randomDays(t, func(seed uint64, w *world, c *Controller) {
+		c.Drain = true
+		busy := func(states []State) bool {
+			return slices.ContainsFunc(states, func(s State) bool { return s.Busy })
+		}
+		left := 200
+		for ; busy(w.rounds(c, 1)); left-- {
+			if left == 0 {
+				t.Fatalf("seed %d: it never ends", seed)
+			}
+		}
+		for _, v := range w.vms {
+			d := w.device(v)
+			if d == nil {
+				if v.ours() {
+					t.Fatalf("seed %d: %s did not join and is reserved", seed, v.Name)
+				}
+				continue
+			}
+			bad := d.Metadata.Labels[DeviceFailed] == w.version
+			if d.Metadata.Labels[DeviceUpdates] == "on" || !v.taken() && (v.ours() != bad || bad && !v.Stopped) {
+				t.Fatalf("seed %d: %s: labels %v lease %+v stopped %v", seed, v.Name, d.Metadata.Labels, v.Lease, v.Stopped)
+			}
+		}
+		// People work on, and the fleet changes, without a controller.
+		w.version = "later"
+		for _, v := range w.vms {
+			if w.lease(v.Name, "person") {
+				_ = w.Start(t.Context(), v.Name)
+			}
+		}
+		for range 5 {
+			w.live()
+		}
+		if len(w.hit) > 0 {
+			t.Fatalf("seed %d: %v", seed, w.hit)
+		}
+	})
+}
+
+func TestDrainTakesTheOfferBack(t *testing.T) {
+	w, c := newWorld(t, 2)
+	w.rounds(c, 60)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.version = "v2"
+	w.rounds(c, 1)
+	l := w.vm("office-1").Lease
+	if l.Ready != "v2" {
+		t.Fatalf("offered %q", l.Ready)
+	}
+	l.Now = "v2" // Ana says yes in the last moment
+	c.Drain = true
+	w.rounds(c, 40)
+	if l.Ready != "" || w.image("office-1") != "desk:v1" {
+		t.Fatalf("offers %q, runs %s", l.Ready, w.image("office-1"))
+	}
+}
+
+func randomDays(t *testing.T, end func(seed uint64, w *world, c *Controller)) {
 	for seed := range uint64(300) {
 		r := rand.New(rand.NewPCG(seed, 1))
 		w, c := newWorld(t, 4)
@@ -506,18 +595,7 @@ func TestRandomDays(t *testing.T) {
 			}
 			w.rounds(c, 1)
 		}
-		w.version = "last"
-		for _, v := range w.vms {
-			if v.taken() {
-				_ = w.Stop(t.Context(), v.Name)
-				v.Lease = nil
-			}
-		}
-		for _, s := range w.rounds(c, 200) {
-			if s.State != "up to date" || s.Image != "desk:last" {
-				t.Fatalf("seed %d: %+v", seed, s)
-			}
-		}
+		end(seed, w, c)
 	}
 }
 

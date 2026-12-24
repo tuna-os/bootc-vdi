@@ -23,11 +23,11 @@ func text(t *testing.T, d document) string {
 }
 
 func TestDocuments(t *testing.T) {
-	all := map[string]kube.Status{"desks": {Time: now, Desktops: []desk.State{
+	all := map[string]kube.Status{"desks": {Time: now, Report: desk.Report{Desktops: []desk.State{
 		{VM: "office-1", Pool: "office", State: "up to date", Image: "desk:v2"},
 		{VM: "office-2", Pool: "office", State: "failed", Detail: strings.Repeat("é", 300)},
 		{VM: "lab-1", Pool: "lab", State: "update waits"},
-	}}}
+	}}}}
 	page := desktopsPage(all, now)
 	rows := page.Rows.([][]string)
 	if rows[0][1] != "office-2" || len(rows[0][4]) > maxText || rows[2][1] != "office-1" {
@@ -55,7 +55,7 @@ func TestLongPageIsCut(t *testing.T) {
 		many = append(many, desk.State{VM: fmt.Sprint(i), State: "up to date"})
 	}
 	many = append(many, desk.State{VM: "broken", State: "problem"})
-	rows := desktopsPage(map[string]kube.Status{"d": {Time: now, Desktops: many}}, now).Rows.([][]string)
+	rows := desktopsPage(map[string]kube.Status{"d": {Time: now, Report: desk.Report{Desktops: many}}}, now).Rows.([][]string)
 	if len(rows) != maxRows || rows[0][1] != "broken" || rows[maxRows-1][2] != "and 102 more" {
 		t.Errorf("%d %q", len(rows), rows[len(rows)-1])
 	}

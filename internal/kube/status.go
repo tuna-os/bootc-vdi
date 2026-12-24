@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"reflect"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,23 +23,23 @@ var configMaps = schema.GroupVersionResource{Version: "v1", Resource: "configmap
 // persons.
 const StatusName = "bootc-vdi-status"
 
-// Status is the desktops of one namespace at one time.
+// Status is the last report about one namespace.
 type Status struct {
-	Time     time.Time    `json:"time"`
-	Desktops []desk.State `json:"desktops"`
+	Time time.Time `json:"time"`
+	desk.Report
 }
 
-// Publisher writes the states of this cluster's namespace to the ConfigMap in
+// Publisher writes the reports about this cluster's namespace to the ConfigMap in
 // the namespace home: at once when they change, and else each minute, so that a
 // reader sees whether the controller works.
-func (c *Cluster) Publisher(home string) func(context.Context, []desk.State) error {
-	var last []desk.State
+func (c *Cluster) Publisher(home string) func(context.Context, desk.Report) error {
+	var last desk.Report
 	var at time.Time
-	return func(ctx context.Context, states []desk.State) error {
-		if now := c.now(); now.Sub(at) < time.Minute && slices.Equal(states, last) {
+	return func(ctx context.Context, report desk.Report) error {
+		if now := c.now(); now.Sub(at) < time.Minute && reflect.DeepEqual(report, last) {
 			return nil
 		}
-		data, err := json.Marshal(Status{Time: c.now().UTC(), Desktops: states})
+		data, err := json.Marshal(Status{Time: c.now().UTC(), Report: report})
 		if err != nil {
 			return err
 		}
@@ -50,7 +50,7 @@ func (c *Cluster) Publisher(home string) func(context.Context, []desk.State) err
 		if _, err := c.dyn.Resource(configMaps).Namespace(home).Patch(ctx, StatusName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 			return fmt.Errorf("publishing the status: %w", err)
 		}
-		last, at = states, c.now()
+		last, at = report, c.now()
 		return nil
 	}
 }
