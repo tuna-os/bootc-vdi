@@ -49,7 +49,7 @@ func (c *Cluster) FindFlightControl(ctx context.Context) (string, error) {
 	case 1:
 		return found[0], nil
 	}
-	return "", fmt.Errorf("Flight Control is in more than one namespace: %v. Choose one with --flightctl-namespace", found)
+	return "", fmt.Errorf("more than one namespace has a Flight Control: %v. Choose one with --flightctl-namespace", found)
 }
 
 // FlightControlCA reads the CA certificate of Flight Control in namespace ns.
