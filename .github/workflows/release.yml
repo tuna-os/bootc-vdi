@@ -1,0 +1,105 @@
+name: release
+
+# Runs for a version tag only. It publishes the controller's image, the plugin,
+# and the index that Corral installs it from. All are signed with the identity
+# that GitHub gives this job (Sigstore), so no key is stored anywhere:
+#
+#   https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/tags/TAG
+#
+# The files beside each binary have the names that Corral looks for.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  publish:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: write # the release
+      packages: write # the image
+      id-token: write # the signatures
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      ISSUER: https://token.actions.githubusercontent.com
+      IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+      COSIGN_YES: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+
+      - name: Image for both architectures
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_USER: ${{ github.actor }}
+        run: |
+          docker login ghcr.io --username "$GH_USER" --password-stdin <<<"$GH_TOKEN"
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=mode=max --sbom=true \
+            --build-arg "VERSION=${GITHUB_REF_NAME#v}" --tag "$IMAGE:$GITHUB_REF_NAME" \
+            --metadata-file built.json --push --file Containerfile .
+          image=$IMAGE@$(jq -er '."containerimage.digest"' built.json)
+          cosign sign "$image"
+          cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$image" >/dev/null
+          echo "ref=$image" >>"$GITHUB_OUTPUT"
+
+      - name: Plugin, YAML and index
+        env:
+          REF: ${{ steps.image.outputs.ref }}
+        run: scripts/release.sh "$GITHUB_REF_NAME" "$REF" dist
+
+      - name: Sign, and verify before anything is published
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          signer=(--certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER")
+          for file in dist/corral-bootc-vdi-{linux,darwin}-{amd64,arm64} dist/marketplace-index.json dist/SHA256SUMS; do
+            cosign sign-blob --bundle "$file.sigstore.json" "$file"
+            cosign verify-blob --bundle "$file.sigstore.json" "${signer[@]}" "$file"
+          done
+          for file in dist/corral-bootc-vdi-{linux,darwin}-{amd64,arm64}; do
+            "$SYFT" scan "file:$file" -o "spdx-json=$file.spdx.json"
+            jq -e '.spdxVersion and (.packages | length > 0)' "$file.spdx.json" >/dev/null
+            cosign attest-blob --type spdxjson --predicate "$file.spdx.json" --bundle "$file.sbom.sigstore.json" "$file"
+            cosign verify-blob-attestation --type spdxjson --bundle "$file.sbom.sigstore.json" "${signer[@]}" "$file"
+          done
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "bootc-vdi $GITHUB_REF_NAME"
