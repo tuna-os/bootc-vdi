@@ -101,7 +101,7 @@ corral_tools() {
   local dir=$WORK/corral
   [ -d "$dir" ] || git clone -q --filter=blob:none https://github.com/tuna-os/corral "$dir"
   git -C "$dir" checkout -q "$CORRAL_COMMIT"
-  (cd "$dir" && go build -o "$WORK/bin/corral" . &&
+  (cd "$dir" && export GOTOOLCHAIN=auto && go build -o "$WORK/bin/corral" . &&
     go build -tags bootc -o "$CORRAL_PLUGIN_DIR/" ./cmd/corral-bootc ./cmd/corral-vdi)
   (cd "$ROOT" && CGO_ENABLED=0 go build -o "$CORRAL_PLUGIN_DIR/" ./cmd/corral-bootc-vdi)
   corral context add test --backend kubevirt --context "kind-$CLUSTER"

@@ -1,7 +1,7 @@
 # Virtual desktops from bootc images, with Flight Control
 
-**Status:** Proposed. Step 1 passes in CI. Step 2 is built in Corral, and not yet
-tested on a cluster. The rest is not built.
+**Status:** Steps 1 to 3 are built and run in CI, and most of step 4. The rest is
+not built.
 **Date:** 2026-12-24
 **Builds on:** [RFC-0001](https://github.com/tuna-os/corral/blob/main/docs/rfc/0001-vdi-plugin.md) (desktop pools),
 [RFC-0005](https://github.com/tuna-os/corral/blob/main/docs/rfc/0005-integrated-display.md) (the display), both in
@@ -71,28 +71,32 @@ So a pool for Flight Control starts from a **disk that never ran**: Corral
 builds it from the bootc image and clones that. There is no golden VM to change
 by hand. What people would change there goes in the Containerfile.
 
-For a golden VM of the old kind, Corral refuses to join the clones to Flight
-Control.
+The plugin cannot see whether a golden VM of the old kind has run. But the agents
+of its clones would all be one device, and the plugin lets a device in once only.
 
 ### 2. Nobody approves a hundred desktops by hand
 
 Flight Control 1.4 wants a yes for each device that asks to join. (Its newer
 documentation has an `EnrollmentApprovalPolicy`, which 1.4.2 does not have.)
-Corral can say that yes itself, and better than a policy can: the request has
-the UUID of the board, and KubeVirt sets that UUID. So Corral knows which VM
-asks:
+The plugin's controller can say that yes itself, and better than a policy can:
+the request has the UUID of the board, and KubeVirt sets that UUID. So it knows
+which VM asks:
 
-1. Corral makes one enrollment credential for each pool, with an end date. It is
-   in a Secret in the pool's namespace, only for its VMs.
-2. A VM starts and its agent asks to join.
-3. Corral looks for a VM of the pool with that UUID which has not joined yet.
-   Only then it approves, and sets the labels `corral.dev/pool` and
-   `corral.dev/updates`. It replaces the labels that the agent asked for, so a
-   VM cannot move itself to another fleet.
+1. An admin gets one enrollment credential for each pool, with an end date.
+   `corral bootc-vdi join` puts it in a Secret beside the pool's VMs.
+2. The controller starts a free VM, and its agent asks to join.
+3. The controller looks for a VM of the pool with that UUID which has not joined
+   yet. Only then it approves. It sets the labels, among them the UID of the VM,
+   and drops the labels that the agent asked for, so a VM cannot move itself to
+   another fleet. From then on the label says which VM a device is, and not what
+   the device reports.
+
+If two devices ask with one UUID, or two VMs have one UUID, none is let in.
 
 A person who is root on a desktop can read the credential and can claim any
-UUID. They gain nothing by it: each UUID joins once, and Corral shows the
-request that it refused.
+UUID. If that desktop has joined, the controller refuses and logs it. If it has
+not joined yet, a machine that knows its UUID could take its place. The UUID is
+random and only the cluster's admins and the desktop itself can read it.
 
 Flight Control can demand a TPM, but its documentation lists makers of real
 chips only. Whether it can trust KubeVirt's virtual TPM is open.
@@ -109,19 +113,31 @@ agent marks that version as failed and does not try it again
 read in 1.4.2). `beforeRebooting` fails into a rollback. Both say "this update
 is broken", not "wait".
 
-Corral decides from outside instead. The fleet takes only desktops with the
+So the decision is made outside the desktop. The fleet takes only desktops with the
 label `corral.dev/updates=on`, and a device that leaves a fleet keeps what it
-has. Corral knows from its claims who uses which desktop:
+has. Corral knows from its claims who uses which desktop.
 
-- **A free desktop** has the label, and updates when its batch comes.
-- **A desktop in use** loses the label at the claim, so it stays as it is.
-  Corral shows "An update is ready" with a button to restart now. When the
-  person leaves, the label comes back and the desktop catches up.
-- **After some days** (an admin decides) the label comes back anyway.
+The label alone is not enough. If it is on for all free desktops, a person can
+get a desktop in the moment when its update has begun, and it restarts in front
+of them. So the label is off almost always, and the controller uses the same lock
+that Corral uses. In Corral a claim is a Lease in Kubernetes, and the first
+writer wins:
 
-Nothing in the guest has a say in this, and a waiting desktop does not count as
-failed. One gap stays: a claim in the moment when an update has begun. Corral
-does not give out a desktop that is updating.
+- **A free desktop:** the controller takes the claim itself, then starts the VM
+  and sets the label on. When the desktop runs the fleet's version, it sets the
+  label off, stops the VM and gives the claim back. Corral gives people the other
+  desktops in that time. Corral needed no change for this.
+- **A desktop in use:** the person has the claim, so the controller cannot take
+  it. It takes it after the person leaves. `corral bootc-vdi update-now` is for a
+  person who does not want to wait. A button for it in Corral comes later.
+- **A version that fails:** the desktop keeps the claim, and no other desktop of
+  the pool starts that version. A new version of the fleet repairs it.
+
+Only a few desktops of a pool update at once. An end of patience, when a desktop
+updates although a person has kept it for weeks, is not built.
+
+The controller keeps nothing in memory that it needs: the Lease and the labels of
+the device say where it was, so it can restart at any time.
 
 ### 4. A desktop that is made new each time
 
@@ -147,13 +163,12 @@ desktops need it to be useful for more than guests.
 
 ```sh
 corral vdi pool create office --image registry.example.com/desktop:stable --size 25
-corral bootc-vdi join office
+corral bootc-vdi join office --fleet office --agent-config agent.yaml
 ```
 
 The first command is Corral's own and builds the disk and the pool. The second is
-this project's plugin: it makes the credential and the fleet, starts the VMs and
-lets them join. The names are not final. After that, the admin changes the image in the fleet, best from
-Git, as Flight Control intends. Corral does not write to the fleet again.
+this project's plugin. After that, the admin changes the image in the fleet, best
+from Git, as Flight Control intends. The plugin never writes to a fleet.
 
 **Desktops** in the dashboard shows for each one, beside its user: the image, up
 to date or not, healthy or not. An admin sees one list and not two.
@@ -167,14 +182,15 @@ because any browser works today.
 
 ## Steps
 
-1. **Try it.** `scripts/kind.sh` puts Flight Control and KubeVirt in
-   one kind cluster. Two VMs from a disk that never ran must join as two devices,
-   update, hold still while in use, and catch up. The `kind` workflow
-   runs it, and it runs on a Linux machine too.
-2. **Pools from an image.** `pool create --image`, without Flight Control. Built.
-   Also good on its own: no golden VM, and each clone has its own identity.
-3. **Join.** The credential, the approval by UUID, and the state in the dashboard.
-4. **Updates that wait for people.** The label and the button.
+1. **Try it.** `scripts/kind.sh` puts Flight Control, KubeVirt and Corral in one
+   kind cluster. The `kind` workflow runs it, and it runs on a Linux machine too.
+   Built.
+2. **Pools from an image.** `corral vdi pool create --image`, without Flight
+   Control. Also good on its own: no golden VM, and each clone has its own
+   identity. Built.
+3. **Join.** The credential, the approval by UUID, and `status`. Built. The state
+   in Corral's dashboard is not.
+4. **Updates that wait for people.** Built. The button is not.
 5. **Fresh desktops** from the fleet's image, then home disks.
 6. **The computers on the desks.**
 
@@ -194,8 +210,11 @@ opens it without a second sign-in.
 
 ## Open questions
 
-- The plugin needs an account in Flight Control that approves devices and sets
-  their labels. How small can its rights be?
+- The plugin's account can approve devices, list them and patch them
+  ([the Role](../deploy/flightctl-role.yaml)). It needs the patch for labels
+  only, but Flight Control has no smaller right. A patch could also change the
+  settings of a device that no fleet owns, and that is most desktops most of the
+  time. Would Flight Control take a right for labels alone?
 - Who may restart a desktop to update it: the person only, or also an admin?
 - Is one Flight Control for many clusters the normal case? Then Corral needs its
   address for each cluster.
