@@ -243,18 +243,42 @@ controller() {
   kubectl -n bootc-vdi rollout status deployment/bootc-vdi --timeout=120s
 }
 
-# can VERB RESOURCE NAMESPACE: whether the controller's account may do it.
-can() { kubectl auth can-i "$1" "$2" -n "$3" --as=system:serviceaccount:bootc-vdi:bootc-vdi 2>/dev/null; }
+# can VERB GROUP|- RESOURCE[/SUBRESOURCE] NAMESPACE [NAME]: whether the controller's
+# account may do it. kubectl auth can-i cannot say: it drops the group of a
+# resource that this cluster does not serve, and Flight Control's are such.
+can() {
+  jq -n --arg verb "$1" --arg group "${2#-}" --arg what "$3" --arg ns "$4" --arg name "${5:-}" '
+    {apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: {
+      user: "system:serviceaccount:bootc-vdi:bootc-vdi",
+      groups: ["system:serviceaccounts", "system:serviceaccounts:bootc-vdi", "system:authenticated"],
+      resourceAttributes: {verb: $verb, group: $group, namespace: $ns, name: $name,
+        resource: ($what / "/")[0], subresource: (($what / "/")[1] // "")}}}' |
+    kubectl create -f - -o jsonpath='{.status.allowed}'
+}
 rights() {
-  local x
-  for x in "get secrets $NS" "delete virtualmachines.kubevirt.io $NS" "patch virtualmachines.kubevirt.io $NS" \
-    "create pods $NS" "get configmaps $NS" "patch configmaps/flightctl-ca bootc-vdi" "update fleets.flightctl.io flightctl" "delete devices.flightctl.io flightctl" \
-    "create certificatesigningrequests.flightctl.io flightctl" "get devices.flightctl.io/console flightctl"; do
-    # shellcheck disable=SC2086 # three words
-    [ "$(can $x)" = no ] || fail "the controller may $x"
-  done
-  [ "$(can patch devices.flightctl.io flightctl)" = yes ] || fail "this check of rights does not work"
-  ok "the controller has no more rights than it needs"
+  local x may
+  while read -r may x; do
+    # shellcheck disable=SC2086 # a list of words
+    [ "$(can $x)" = "$may" ] || fail "may the controller $x? It should be $may"
+  done <<RIGHTS
+true list kubevirt.io virtualmachines $NS
+true patch flightctl.io devices flightctl
+true update flightctl.io enrollmentrequests/approval flightctl
+true patch - configmaps bootc-vdi bootc-vdi-status
+false get - secrets $NS
+false get - configmaps $NS
+false patch - configmaps bootc-vdi flightctl-ca
+false create - pods $NS
+false create - pods bootc-vdi
+false patch kubevirt.io virtualmachines $NS
+false delete kubevirt.io virtualmachines $NS
+false update flightctl.io fleets flightctl
+false patch flightctl.io fleets flightctl
+false delete flightctl.io devices flightctl
+false get flightctl.io devices/console flightctl
+false create flightctl.io certificatesigningrequests flightctl
+RIGHTS
+  ok "the controller has the rights that it needs, and no others"
 }
 
 pool() {
