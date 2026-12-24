@@ -49,14 +49,21 @@ func Connect(kubeContext, namespace string) (*Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	sub := dynamic.ConfigFor(cfg)
-	sub.APIPath = "/apis"
-	sub.GroupVersion = &schema.GroupVersion{Group: "subresources.kubevirt.io", Version: "v1"}
-	client, err := rest.RESTClientFor(sub)
+	client, err := powerClient(cfg)
 	if err != nil {
 		return nil, err
 	}
 	return &Cluster{ns: namespace, dyn: dyn, sub: client, now: time.Now}, nil
+}
+
+// powerClient is for the start and stop of VMs. KubeVirt does not say what those
+// answer with, so it refuses (406) who does not accept anything.
+func powerClient(cfg *rest.Config) (*rest.RESTClient, error) {
+	sub := dynamic.ConfigFor(cfg)
+	sub.APIPath = "/apis"
+	sub.GroupVersion = &schema.GroupVersion{Group: "subresources.kubevirt.io", Version: "v1"}
+	sub.AcceptContentTypes = "application/json, */*"
+	return rest.RESTClientFor(sub)
 }
 
 func text(o *unstructured.Unstructured, path ...string) string {
