@@ -238,11 +238,22 @@ one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'
 controller() {
   docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
   kind load docker-image bootc-vdi:dev --name "$CLUSTER"
-  sed "s/corral-vms/$NS/; s/args: \[run,/args: [run, --every=5s, --parallel=1,/" "$ROOT/deploy/controller.yaml" | kubectl apply -f -
-  kubectl apply -f "$ROOT/deploy/flightctl-role.yaml"
-  kubectl -n bootc-vdi create configmap flightctl-ca --from-file=ca.crt="$WORK/ca.crt"
-  kubectl -n bootc-vdi rollout status deployment/bootc-vdi --timeout=120s
+  # It finds Flight Control and its CA, and waits until the controller works.
+  desks install --image bootc-vdi:dev --yes -- --every=5s --parallel=1
 }
+
+# credential DAYS: a new credential for the pool, and the pool joins with it.
+credential() {
+  flightctl certificate request --expiration="$1d" --output-dir "$WORK" >"$WORK/agent.yaml"
+  printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n' >>"$WORK/agent.yaml"
+  desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
+  rm -f "$WORK/agent.yaml" "$WORK"/*.key
+}
+# lasts DAYS: the controller knows that the credential is good for so long.
+lasts() { desks status --json | jq -e --argjson days "$1" '.credentials[0].ends | fromdate > now + $days * 86400'; }
+# left_over DEVICE: status says that its desktop was deleted. gone: it does not.
+left_over() { desks status --json | jq -e --arg d "$1" '.gone // [] | any(.device == $d)'; }
+none_left() { desks status --json | jq -e '.gone // [] | length == 0'; }
 
 # can VERB GROUP|- RESOURCE[/SUBRESOURCE] NAMESPACE [NAME]: whether the controller's
 # account may do it. kubectl auth can-i cannot say: it drops the group of a
@@ -297,10 +308,7 @@ pool() {
   say "The pool joins the fleet"
   controller
   rights
-  flightctl certificate request --expiration=1d --output-dir "$WORK" >"$WORK/agent.yaml"
-  printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n' >>"$WORK/agent.yaml"
-  desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
-  rm -f "$WORK/agent.yaml" "$WORK"/*.key
+  credential 1
   for vm in $(members); do
     until_ok 900 "$vm joined by itself and runs the fleet's version" good "$vm" v1
     until_ok 180 "$vm is off and free again" free "$vm"
@@ -308,6 +316,13 @@ pool() {
   [ "$(flightctl get devices -o json | jq '[.items[].metadata.name] | unique | length')" = "$SIZE" ] ||
     fail "the desktops do not have an identity each"
   desks status
+
+  say "A new credential"
+  desks status 2>&1 >/dev/null | grep -q "the credential of pool $POOL ends on" || fail "no warning that the credential ends in a day"
+  ok "status warns that the credential ends"
+  credential 365
+  until_ok 60 "the new credential replaces it" lasts 300
+  [ -z "$(desks status 2>&1 >/dev/null)" ] || fail "status still warns"
 }
 
 test_all() {
@@ -364,6 +379,27 @@ test_all() {
   desks ui pools | jq -e '.kind == "rows" and .rows[0].state == "ok"' >/dev/null || fail "Corral's widget: $(desks ui pools)"
   desks ui desktops | jq -e --argjson n "$SIZE" '.kind == "table" and (.rows | length) == $n' >/dev/null || fail "Corral's page: $(desks ui desktops)"
   ok "the plugin gives Corral its widget and its page"
+
+  say "A desktop is deleted"
+  until_ok 180 "the repaired desktop is free" free "$broken"
+  local gone kept
+  gone=$(device "$broken" | jq -r .metadata.name)
+  kept=$(device "$other" | jq -r .metadata.name)
+  kubectl -n "$NS" delete vm "$broken" --timeout=120s
+  until_ok 60 "status names the device of the deleted desktop" left_over "$gone"
+  if left_over "$kept" >/dev/null; then fail "status calls Ana's desktop deleted"; fi
+  desks clean --yes
+  [ "$(flightctl get devices -o json | jq -r '.items[].metadata.name')" = "$kept" ] || fail "Flight Control does not have Ana's device alone"
+  until_ok 60 "only the device of the deleted desktop is gone" none_left
+
+  say "Uninstall"
+  desks uninstall --yes --wait 15m
+  [ "$(can list kubevirt.io virtualmachines "$NS")" = false ] || fail "the controller still has rights in $NS"
+  [ "$(can patch flightctl.io devices flightctl)" = false ] || fail "the controller still has rights in Flight Control"
+  [ -z "$(kubectl -n bootc-vdi get deployments,pods -o name)" ] || fail "the controller still runs"
+  held_by "$other" ana || fail "Ana lost the desktop"
+  device "$other" >/dev/null || fail "Ana's device is gone"
+  ok "the controller and its rights are gone, and Ana still works"
 }
 
 down() {
