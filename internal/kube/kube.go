@@ -1,0 +1,178 @@
+// Package kube reads and changes the desktops of one namespace.
+package kube
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/tuna-os/bootc-vdi/internal/desk"
+)
+
+var (
+	vms       = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}
+	instances = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachineinstances"}
+	leases    = schema.GroupVersionResource{Group: "coordination.k8s.io", Version: "v1", Resource: "leases"}
+	secrets   = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+)
+
+// leaseSeconds only shows on the Lease. Corral never takes over a Lease that
+// somebody else holds, not even an old one.
+const leaseSeconds = 3600
+
+// Cluster is the desktops of one namespace.
+type Cluster struct {
+	ns  string
+	dyn dynamic.Interface
+	sub *rest.RESTClient // KubeVirt's start and stop
+	now func() time.Time
+}
+
+// Connect uses the Pod's own account in a cluster, and else the kubeconfig.
+func Connect(kubeContext, namespace string) (*Cluster, error) {
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(clientcmd.NewDefaultClientConfigLoadingRules(),
+		&clientcmd.ConfigOverrides{CurrentContext: kubeContext}).ClientConfig()
+	if err != nil {
+		return nil, err
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	sub := dynamic.ConfigFor(cfg)
+	sub.APIPath = "/apis"
+	sub.GroupVersion = &schema.GroupVersion{Group: "subresources.kubevirt.io", Version: "v1"}
+	client, err := rest.RESTClientFor(sub)
+	if err != nil {
+		return nil, err
+	}
+	return &Cluster{ns: namespace, dyn: dyn, sub: client, now: time.Now}, nil
+}
+
+func text(o *unstructured.Unstructured, path ...string) string {
+	s, _, _ := unstructured.NestedString(o.Object, path...) //nolint:errcheck // another type is no text
+	return s
+}
+
+func toVM(o *unstructured.Unstructured) desk.VM {
+	labels, notes := o.GetLabels(), o.GetAnnotations()
+	vm := desk.VM{
+		Name: o.GetName(), UID: string(o.GetUID()),
+		Pool: labels[desk.LabelPool], Fleet: labels[desk.LabelFleet],
+		Assigned: notes[desk.LabelAssigned], UpdateNow: notes[desk.AnnoUpdateNow],
+	}
+	if vm.Assigned == "" {
+		vm.Assigned = labels[desk.LabelAssigned]
+	}
+	return vm
+}
+
+// VMs lists the pool members that should be in Flight Control.
+func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
+	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{LabelSelector: desk.LabelFleet + "," + desk.LabelPool})
+	if err != nil {
+		return nil, err
+	}
+	running, err := c.dyn.Resource(instances).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	claims, err := c.dyn.Resource(leases).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string]*unstructured.Unstructured{}
+	for i := range running.Items {
+		byName[running.Items[i].GetName()] = &running.Items[i]
+	}
+	leaseOf := map[string]*unstructured.Unstructured{}
+	for i := range claims.Items {
+		leaseOf[claims.Items[i].GetName()] = &claims.Items[i]
+	}
+	out := make([]desk.VM, 0, len(list.Items))
+	for i := range list.Items {
+		vm := toVM(&list.Items[i])
+		if vmi := byName[vm.Name]; vmi != nil {
+			vm.Ready = text(vmi, "status", "phase") == "Running"
+			vm.BoardUUID = text(vmi, "spec", "domain", "firmware", "uuid")
+		} else {
+			vm.Stopped = text(&list.Items[i], "status", "printableStatus") == "Stopped"
+		}
+		if l := leaseOf[desk.LeasePrefix+vm.Name]; l != nil {
+			vm.Lease = &desk.Lease{Holder: text(l, "spec", "holderIdentity"), Version: l.GetResourceVersion()}
+			vm.Lease.Since, _ = time.Parse(time.RFC3339Nano, text(l, "spec", "acquireTime")) //nolint:errcheck // zero is very old
+		}
+		out = append(out, vm)
+	}
+	return out, nil
+}
+
+func (c *Cluster) power(ctx context.Context, vm, verb string) error {
+	err := c.sub.Put().Namespace(c.ns).Resource("virtualmachines").Name(vm).SubResource(verb).
+		Body([]byte("{}")).Do(ctx).Error()
+	if apierrors.IsConflict(err) {
+		return nil // it is on its way already; the next round looks again
+	}
+	return err
+}
+
+// Start starts a VM.
+func (c *Cluster) Start(ctx context.Context, vm string) error { return c.power(ctx, vm, "start") }
+
+// Stop shuts a VM down.
+func (c *Cluster) Stop(ctx context.Context, vm string) error { return c.power(ctx, vm, "stop") }
+
+func (c *Cluster) lease(vm desk.VM) *unstructured.Unstructured {
+	now := c.now().UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+		// Without Corral's member label, Corral does not take this for a person's
+		// session, and its time limits for sessions do not end it.
+		"metadata": map[string]any{
+			"name": desk.LeasePrefix + vm.Name, "namespace": c.ns,
+			"labels": map[string]any{"app.kubernetes.io/managed-by": desk.Holder},
+		},
+		"spec": map[string]any{
+			"holderIdentity": desk.Holder, "acquireTime": now, "renewTime": now, "leaseDurationSeconds": int64(leaseSeconds),
+		},
+	}}
+}
+
+// Acquire makes the Lease. The first writer wins, so this and Corral cannot
+// both have a desktop.
+func (c *Cluster) Acquire(ctx context.Context, vm desk.VM) (bool, error) {
+	_, err := c.dyn.Resource(leases).Namespace(c.ns).Create(ctx, c.lease(vm), metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Renew sets the time of our Lease to now.
+func (c *Cluster) Renew(ctx context.Context, vm desk.VM) error {
+	l := c.lease(vm)
+	l.SetResourceVersion(vm.Lease.Version)
+	_, err := c.dyn.Resource(leases).Namespace(c.ns).Update(ctx, l, metav1.UpdateOptions{})
+	return err
+}
+
+// Release deletes our Lease.
+func (c *Cluster) Release(ctx context.Context, vm desk.VM) error {
+	if vm.Lease == nil || vm.Lease.Holder != desk.Holder {
+		return fmt.Errorf("the claim on %s is not ours", vm.Name)
+	}
+	err := c.dyn.Resource(leases).Namespace(c.ns).Delete(ctx, desk.LeasePrefix+vm.Name,
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &vm.Lease.Version}})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}

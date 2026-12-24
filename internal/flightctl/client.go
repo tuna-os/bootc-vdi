@@ -1,0 +1,279 @@
+// Package flightctl is a small client for the few Flight Control API calls
+// that the controller needs. Its account has rights for these calls only: see
+// deploy/flightctl-role.yaml.
+package flightctl
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// ErrNotFound is returned for an object that does not exist.
+var ErrNotFound = errors.New("not found")
+
+const (
+	annoTemplateVersion         = "fleet-controller/templateVersion"
+	annoRenderedTemplateVersion = "fleet-controller/renderedTemplateVersion"
+	annoRenderedVersion         = "device-controller/renderedVersion"
+)
+
+type metadata struct {
+	Name        string            `json:"name"`
+	Labels      map[string]string `json:"labels"`
+	Annotations map[string]string `json:"annotations"`
+	Owner       string            `json:"owner"`
+	Continue    string            `json:"continue"`
+}
+
+type condition struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+// Device is a desktop that has joined.
+type Device struct {
+	Metadata metadata `json:"metadata"`
+	Status   struct {
+		Conditions []condition `json:"conditions"`
+		Config     struct {
+			RenderedVersion string `json:"renderedVersion"`
+		} `json:"config"`
+		OS struct {
+			Image string `json:"image"`
+		} `json:"os"`
+		Updated struct {
+			Status string `json:"status"`
+		} `json:"updated"`
+	} `json:"status"`
+}
+
+// TemplateVersion is the version of the fleet that the device was last given.
+func (d Device) TemplateVersion() string { return d.Metadata.Annotations[annoTemplateVersion] }
+
+// Runs reports whether the device says that it runs version of its fleet, and
+// not only that it was told to.
+func (d Device) Runs(version string) bool {
+	a := d.Metadata.Annotations
+	return version != "" && a[annoTemplateVersion] == version && a[annoRenderedTemplateVersion] == version &&
+		a[annoRenderedVersion] != "" && a[annoRenderedVersion] == d.Status.Config.RenderedVersion &&
+		d.Status.Updated.Status == "UpToDate"
+}
+
+// UpdateError is why the last update failed, or empty.
+func (d Device) UpdateError() string {
+	for _, c := range d.Status.Conditions {
+		if c.Type == "Updating" && c.Reason == "Error" {
+			if c.Message == "" {
+				return "the update failed"
+			}
+			return c.Message
+		}
+	}
+	return ""
+}
+
+// Request is a device that asks to join.
+type Request struct {
+	Metadata metadata `json:"metadata"`
+	Spec     struct {
+		DeviceStatus struct {
+			SystemInfo map[string]any `json:"systemInfo"`
+		} `json:"deviceStatus"`
+	} `json:"spec"`
+	Status struct {
+		Conditions []condition `json:"conditions"`
+	} `json:"status"`
+}
+
+// BoardUUID is the UUID that the machine reports. In a VM, KubeVirt sets it.
+func (r Request) BoardUUID() string {
+	s, _ := r.Spec.DeviceStatus.SystemInfo["productUuid"].(string)
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// Pending reports whether nobody has decided about the request yet.
+func (r Request) Pending() bool {
+	for _, c := range r.Status.Conditions {
+		if (c.Type == "Approved" || c.Type == "Denied") && c.Status == "True" {
+			return false
+		}
+	}
+	return true
+}
+
+// Config says how to reach the service.
+type Config struct {
+	Server    string // https://…
+	CAFile    string // empty: the system's CAs
+	TokenFile string // read for each request, because Kubernetes renews it
+}
+
+// Client talks to one Flight Control service.
+type Client struct {
+	base, tokenFile string
+	http            *http.Client
+}
+
+// New makes a client. The certificate of the server is always checked.
+func New(cfg Config) (*Client, error) {
+	u, err := url.Parse(cfg.Server)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("the Flight Control server must be an https:// address, not %q", cfg.Server)
+	}
+	if cfg.TokenFile == "" {
+		return nil, errors.New("a file with the Flight Control token is needed")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.CAFile != "" {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig.RootCAs = x509.NewCertPool()
+		if !tlsConfig.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%s has no certificate", cfg.CAFile)
+		}
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
+	return &Client{
+		base: strings.TrimRight(cfg.Server, "/"), tokenFile: cfg.TokenFile,
+		http: &http.Client{
+			Transport: transport, Timeout: 30 * time.Second,
+			// The token must not follow a redirect to another place.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+func (c *Client) call(ctx context.Context, method, path, contentType string, body, into any) error {
+	var payload io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		payload = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, payload)
+	if err != nil {
+		return err
+	}
+	token, err := os.ReadFile(c.tokenFile)
+	if err != nil {
+		return fmt.Errorf("reading the Flight Control token: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set("Flightctl-API-Version", "v1beta1")
+	if body != nil {
+		req.Header.Set("Content-Type", contentType)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close() //nolint:errcheck // nothing is written
+	data, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
+	if err != nil {
+		return err
+	}
+	switch {
+	case res.StatusCode == http.StatusNotFound:
+		return fmt.Errorf("%s: %w", path, ErrNotFound)
+	case res.StatusCode < 200 || res.StatusCode > 299:
+		return fmt.Errorf("%s %s: %s: %s", method, path, res.Status, message(data))
+	case into == nil:
+		return nil
+	}
+	return json.Unmarshal(data, into)
+}
+
+func message(data []byte) string {
+	var status struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(data, &status) == nil && status.Message != "" {
+		return status.Message
+	}
+	if len(data) > 200 {
+		data = data[:200]
+	}
+	return string(data)
+}
+
+// list reads all pages of a list.
+func list[T any](ctx context.Context, c *Client, path string, query url.Values) ([]T, error) {
+	var all []T
+	query.Set("limit", "500")
+	for {
+		var page struct {
+			Metadata metadata `json:"metadata"`
+			Items    []T      `json:"items"`
+		}
+		if err := c.call(ctx, http.MethodGet, path+"?"+query.Encode(), "", nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if page.Metadata.Continue == "" || page.Metadata.Continue == query.Get("continue") {
+			return all, nil
+		}
+		query.Set("continue", page.Metadata.Continue)
+	}
+}
+
+// Devices lists the devices with these labels.
+func (c *Client) Devices(ctx context.Context, selector string) ([]Device, error) {
+	return list[Device](ctx, c, "/api/v1/devices", url.Values{"labelSelector": {selector}})
+}
+
+// Requests lists all requests to join.
+func (c *Client) Requests(ctx context.Context) ([]Request, error) {
+	return list[Request](ctx, c, "/api/v1/enrollmentrequests", url.Values{})
+}
+
+// FleetVersion is the version of the fleet's template that its devices should
+// run. It is empty for a moment after the fleet was made.
+func (c *Client) FleetVersion(ctx context.Context, fleet string) (string, error) {
+	var f struct {
+		Metadata metadata `json:"metadata"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/api/v1/fleets/"+url.PathEscape(fleet), "", nil, &f); err != nil {
+		return "", err
+	}
+	return f.Metadata.Annotations[annoTemplateVersion], nil
+}
+
+// Approve lets a device in with exactly these labels. The labels that the
+// device asked for are dropped.
+func (c *Client) Approve(ctx context.Context, request string, labels map[string]string) error {
+	return c.call(ctx, http.MethodPut, "/api/v1/enrollmentrequests/"+url.PathEscape(request)+"/approval", "application/json",
+		map[string]any{"approved": true, "replaceLabels": true, "labels": labels}, nil)
+}
+
+// SetLabels changes some labels of a device and leaves the others.
+func (c *Client) SetLabels(ctx context.Context, device string, labels map[string]string) error {
+	type op struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value string `json:"value"`
+	}
+	escape := strings.NewReplacer("~", "~0", "/", "~1")
+	ops := make([]op, 0, len(labels))
+	for k, v := range labels {
+		ops = append(ops, op{"add", "/metadata/labels/" + escape.Replace(k), v}) // "add" replaces, too
+	}
+	return c.call(ctx, http.MethodPatch, "/api/v1/devices/"+url.PathEscape(device), "application/json-patch+json", ops, nil)
+}

@@ -1,18 +1,20 @@
 name: kind
 
-# Flight Control and KubeVirt in one kind cluster (docs/design.md): two VMs from
-# one bootc disk join a fleet and update.
+# Flight Control, KubeVirt and Corral in one kind cluster: Corral makes a pool
+# from a bootc image, and the plugin lets it join and updates it.
 
 on:
   # A push covers the branches here, a pull request covers forks.
   push:
-    paths:
+    paths: &paths
       - .github/workflows/kind.yml
       - scripts/kind.sh
+      - "**.go"
+      - go.sum
+      - Containerfile
+      - deploy/**
   pull_request:
-    paths:
-      - .github/workflows/kind.yml
-      - scripts/kind.sh
+    paths: *paths
   workflow_dispatch:
 
 permissions:
@@ -24,28 +26,37 @@ concurrency:
 
 jobs:
   kind:
+    # A pull request from a branch here has the push run already.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       KIND_VERSION: v0.30.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
       - name: Install the tools
         run: |
           curl -fsSLo kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
           sudo install kind /usr/local/bin/kind
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman qemu-utils
-          helm version --short
-          ls -l /dev/kvm || true
+          sudo apt-get install -y --no-install-recommends podman
+          # The disks of the pool need the room of these.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          ls -l /dev/kvm
           df -h /
-      - name: Cluster with KubeVirt and Flight Control
+      - name: Cluster with KubeVirt, Flight Control and Corral
         run: scripts/kind.sh up
       - name: Desktop image
         run: scripts/kind.sh image
-      - name: Two desktops join and update
+      - name: Corral makes a pool, and it joins
+        run: scripts/kind.sh pool
+      - name: People come and go while the image changes
         run: scripts/kind.sh test
       - name: Say what the cluster did
         if: failure()
@@ -54,7 +65,8 @@ jobs:
           df -h /
           free -m
           kubectl get pods -A -o wide
-          kubectl get vm,vmi -A
+          kubectl get vm,vmi,pvc,volumesnapshot,vmclone,vmsnapshot,vmrestore,lease -n desks
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
-          kubectl -n desks logs -l corral.dev/vdi-pool=desk -c guest-console-log --tail=600 --prefix
+          kubectl -n desks logs -l kubevirt.io=virt-launcher -c guest-console-log --tail=400 --prefix
+          kubectl -n bootc-vdi logs deployment/bootc-vdi --tail=300
           kubectl -n flightctl logs -l flightctl.service=flightctl-api --tail=80 --prefix
