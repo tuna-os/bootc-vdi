@@ -21,7 +21,8 @@ func TestGone(t *testing.T) {
 	lost := w.vm("office-2").UID
 	w.vms = w.vms[:1]
 	w.devices = append(w.devices,
-		device("kept", map[string]string{DeviceVMUID: "golden"}), // its VM exists, but is in no pool now
+		device("kept", map[string]string{DeviceSpace: "desks", DeviceVMUID: "golden"}), // its VM exists, but is in no pool now
+		device("labs", map[string]string{DeviceSpace: "labs", DeviceVMUID: "uid-1-of-labs"}),
 		device("stranger", map[string]string{DeviceSpace: "desks"}))
 	r, err := c.Round(t.Context())
 	want := []Gone{{Device: "dev-" + lost, VM: "office-2", UID: lost, Pool: "office"}}

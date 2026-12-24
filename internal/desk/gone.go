@@ -20,7 +20,7 @@ func (c *Controller) gone(ctx context.Context, vms []VM, devices []flightctl.Dev
 	for _, d := range devices {
 		l := d.Metadata.Labels
 		uid := l[DeviceVMUID]
-		if known[uid] || len(out) == maxGone {
+		if known[uid] || l[DeviceSpace] != c.Namespace || len(out) == maxGone {
 			continue
 		}
 		if exist == nil {

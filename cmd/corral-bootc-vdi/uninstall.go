@@ -116,8 +116,11 @@ func drain(ctx context.Context, cluster *kube.Cluster, home string, pools []stri
 		last = busy
 		return len(busy) == 0, nil
 	})
-	if errors.Is(err, context.DeadlineExceeded) && len(last) > 0 {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if len(last) > 0 {
 		return fmt.Errorf("it still works on %s", strings.Join(last, ", "))
 	}
-	return err
+	return errors.New("it does not answer")
 }
