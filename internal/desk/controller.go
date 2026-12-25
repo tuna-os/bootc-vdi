@@ -103,9 +103,13 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) {
 // must remember is in the Lease and in the labels of the device, so it can stop
 // at any point and go on after a restart. Without a report it saw nothing.
 func (c *Controller) Round(ctx context.Context) (*Report, error) {
-	views, report, err := c.observe(ctx)
+	vms, err := c.Cluster.VMs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("listing the desktops: %w", err)
+	}
+	views, report, err := c.observe(ctx, vms)
+	if err != nil {
+		return nil, errors.Join(err, c.letGo(ctx, vms))
 	}
 	if c.last == nil {
 		c.last, c.joinWait, c.began = map[string]string{}, map[string]time.Time{}, map[string]time.Time{}
@@ -160,11 +164,19 @@ func firstOnes(views []view) map[string]string {
 	return first
 }
 
-func (c *Controller) observe(ctx context.Context) ([]view, *Report, error) {
-	vms, err := c.Cluster.VMs(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("listing the desktops: %w", err)
+// letGo is for a Flight Control that does not answer. A person cannot start a
+// desktop that we borrowed, so they get it back if its update has not begun.
+func (c *Controller) letGo(ctx context.Context, vms []VM) error {
+	var errs []error
+	for _, vm := range vms {
+		if ctx.Err() == nil && vm.borrowed() && !vm.Lease.Began {
+			errs = append(errs, c.Cluster.Return(ctx, vm))
+		}
 	}
+	return errors.Join(errs...)
+}
+
+func (c *Controller) observe(ctx context.Context, vms []VM) ([]view, *Report, error) {
 	devices, err := c.Fleets.Devices(ctx, DeviceSpace+"="+c.Namespace)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing the devices: %w", err)

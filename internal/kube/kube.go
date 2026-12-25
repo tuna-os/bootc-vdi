@@ -111,12 +111,15 @@ func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
 	out := make([]desk.VM, 0, len(list.Items))
 	for i := range list.Items {
 		vm := toVM(&list.Items[i])
+		// KubeVirt keeps the instance of a VM that crashed, or that somebody turned
+		// off from the inside, until the next start.
+		ended := true
 		if vmi := byName[vm.Name]; vmi != nil {
-			vm.Ready = text(vmi, "status", "phase") == "Running"
+			phase := text(vmi, "status", "phase")
+			vm.Ready, ended = phase == "Running", phase == "Succeeded" || phase == "Failed"
 			vm.BoardUUID = text(vmi, "spec", "domain", "firmware", "uuid")
-		} else {
-			vm.Stopped = text(&list.Items[i], "status", "printableStatus") == "Stopped"
 		}
+		vm.Stopped = ended && text(&list.Items[i], "status", "printableStatus") == "Stopped"
 		if l := leaseOf[desk.LeasePrefix+vm.Name]; l != nil {
 			notes := l.GetAnnotations()
 			vm.Lease = &desk.Lease{
