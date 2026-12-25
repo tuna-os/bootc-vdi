@@ -75,13 +75,18 @@ kubevirt() {
 
 # kind's own storage has no snapshots. This is the CSI project's test driver.
 storage() {
-  local from=https://github.com/kubernetes-csi/external-snapshotter dir
-  kubectl apply -k "$from/client/config/crd?ref=$SNAPSHOTTER_VERSION" >/dev/null
-  kubectl apply -k "$from/deploy/kubernetes/snapshot-controller?ref=$SNAPSHOTTER_VERSION" >/dev/null
+  local dir
   dir=$(mktemp -d "$WORK/csi.XXXX")
-  git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir"
-  "$dir/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
-  kubectl apply -f "$dir/examples/csi-storageclass.yaml"
+  # Not with kubectl's own download: it ends after 27 seconds, and has no second try.
+  curl -fsSL --retry 5 --retry-all-errors -o "$dir/snapshotter.tar.gz" \
+    "https://github.com/kubernetes-csi/external-snapshotter/archive/refs/tags/$SNAPSHOTTER_VERSION.tar.gz"
+  mkdir "$dir/snapshotter"
+  tar -xzf "$dir/snapshotter.tar.gz" -C "$dir/snapshotter" --strip-components=1
+  kubectl apply -k "$dir/snapshotter/client/config/crd" >/dev/null
+  kubectl apply -k "$dir/snapshotter/deploy/kubernetes/snapshot-controller" >/dev/null
+  git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir/driver"
+  "$dir/driver/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
+  kubectl apply -f "$dir/driver/examples/csi-storageclass.yaml"
   rm -rf "$dir"
 }
 
