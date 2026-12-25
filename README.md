@@ -30,7 +30,8 @@ each desktop pulls its updates itself.
      https://github.com/tuna-os/bootc-vdi/releases/latest/download/marketplace-index.json \
      --signer-identity https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/heads/main \
      --signer-issuer https://token.actions.githubusercontent.com
-   corral plugin install tuna-os/bootc-vdi
+   corral plugin info tuna-os/bootc-vdi    # what it may do
+   corral plugin install tuna-os/bootc-vdi --accept-permissions
    ```
 
 2. Install the controller. Name the namespace of your pools:
