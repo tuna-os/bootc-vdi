@@ -211,9 +211,9 @@ func (c *Cluster) Offer(ctx context.Context, vm desk.VM, version string) error {
 	return err
 }
 
-// Borrow writes the mark of Corral's own stops and releases on a person's Lease.
+// Borrow writes the mark that Corral also has for its own stops and releases on a person's Lease.
 func (c *Cluster) Borrow(ctx context.Context, vm desk.VM, until time.Time) (bool, error) {
-	return c.mark(ctx, vm, map[string]any{desk.AnnoMark: desk.StopMark(until), desk.AnnoBorrowed: nil})
+	return c.mark(ctx, vm, map[string]any{desk.AnnoMark: desk.UpdateMark(until), desk.AnnoBorrowed: nil})
 }
 
 // Begin writes that the borrowed desktop runs for us.

@@ -39,9 +39,10 @@ const (
 
 	// AnnoMark is "<time> <who> <action>" on the Lease of a person. Until that time,
 	// Corral does not start the desktop or give it back, and who has it to
-	// themselves. After it, Corral does the action: "stop" is what it did last.
-	AnnoMark = "corral.dev/vdi-release"
-	markStop = "stop"
+	// themselves. With "update", Corral tells the person so, and stops the
+	// desktop when we did not end in time.
+	AnnoMark   = "corral.dev/vdi-release"
+	markUpdate = "update"
 	// AnnoBorrowed is our own, beside our mark: from here on the desktop runs for us.
 	AnnoBorrowed = "bootc-vdi.corral.dev/borrowed"
 
@@ -90,9 +91,9 @@ func ParseMark(s string) Mark {
 	return Mark{By: by, Until: at}
 }
 
-// StopMark is what AnnoMark says while we have a desktop until then.
-func StopMark(until time.Time) string {
-	return until.UTC().Format(time.RFC3339Nano) + " " + Holder + " " + markStop
+// UpdateMark is what AnnoMark says while we have a desktop until then.
+func UpdateMark(until time.Time) string {
+	return until.UTC().Format(time.RFC3339Nano) + " " + Holder + " " + markUpdate
 }
 
 // VM is one member of a pool.

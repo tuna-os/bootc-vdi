@@ -155,7 +155,7 @@ func TestBorrow(t *testing.T) {
 		t.Fatalf("%v %v", ok, err)
 	}
 	l, err := c.dyn.Resource(leases).Namespace("desks").Get(t.Context(), "corral-vdi-office-1", metav1.GetOptions{})
-	if err != nil || l.GetAnnotations()["corral.dev/vdi-release"] != "2026-01-01T01:00:00Z bootc-vdi stop" || text(l, "spec", "holderIdentity") != "ben" {
+	if err != nil || l.GetAnnotations()["corral.dev/vdi-release"] != "2026-01-01T01:00:00Z bootc-vdi update" || text(l, "spec", "holderIdentity") != "ben" {
 		t.Fatalf("%v %v", l, err)
 	}
 	if got := one().Lease; got.Mark != (desk.Mark{By: desk.Holder, Until: until}) || got.Began {

@@ -19,7 +19,7 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-23c406017ad6b3d594c03660b251b01a3fdd6493}
+CORRAL_COMMIT=${CORRAL_COMMIT:-bde74e4af2c414db72069e006ae2d4b890c35ab7}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -242,6 +242,8 @@ online() { [ -n "$2" ] && [ "$(boot_of "$1")" != "$2" ]; }
 off() { [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Stopped ]; }
 mark_of() { kubectl -n "$NS" get lease "corral-vdi-$1" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-release}'; }
 borrowed() { grep -q " bootc-vdi " <<<"$(mark_of "$1")"; }
+running() { [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Running ]; }
+unmarked() { [ -z "$(mark_of "$1")" ]; }
 theirs() { [ -z "$(mark_of "$1")" ] && off "$1"; }
 # start_code WHO VM: how Corral answers when a person starts the desktop now.
 start_code() {
@@ -264,7 +266,7 @@ dashboard() {
   trap "kill $! 2>/dev/null || true" EXIT
   until_ok 60 "the dashboard answers" curl -fsS -o /dev/null "http://$DASHBOARD/api/capabilities"
 }
-# person WHO get|full|asked|update|look|start|leave NAME: see person.js.
+# person WHO get|full|asked|update|updating|look|start|leave NAME: see person.js.
 person() { NODE_PATH=$WORK/node/node_modules SHOTS=$WORK/shots node "$ROOT/scripts/person.js" "http://$DASHBOARD" "$@"; }
 
 controller() {
@@ -421,9 +423,24 @@ test_all() {
   held_by "$other" ana || fail "Ana lost the desktop at the end of the session"
   fleet v2 /etc/corral-away
   until_ok 1200 "the controller borrows Ana's desktop" borrowed "$other"
+
+  # A start that Corral had begun before the mark comes after it. The controller
+  # waits 30 seconds for that, so this comes first.
+  "$WORK/bin/virtctl" -n "$NS" start "$other"
+  until_ok 120 "the controller lets go of a desktop that Ana started" unmarked "$other"
+  until_ok 180 "it runs for Ana" running "$other"
+  sleep 30
+  running "$other" || fail "the controller stopped the desktop that Ana started"
+  unmarked "$other" || fail "the controller took the desktop from Ana again"
   good "$broken" v2 || fail "Ana's desktop did not wait for the free one: $(state "$broken")"
+  "$WORK/bin/virtctl" -n "$NS" stop "$other"
+
+  until_ok 300 "the controller borrows it again" borrowed "$other"
   [ "$(start_code ana "$other")" = 409 ] || fail "Ana can start a desktop that updates"
-  until_ok 900 "Ana's desktop updated while Ana was away" good "$other" v2
+  until_ok 300 "it runs for the update" running "$other"
+  person ana updating "$other"
+  kubectl -n bootc-vdi delete pod --all --wait=false
+  until_ok 900 "Ana's desktop updated while Ana was away, also with a new controller" good "$other" v2
   until_ok 180 "it is off, and Ana can have it again" theirs "$other"
   held_by "$other" ana || fail "Ana lost the desktop"
   boot=$(boot_of "$other")

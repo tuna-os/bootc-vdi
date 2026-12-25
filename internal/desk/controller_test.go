@@ -64,7 +64,7 @@ func (w *world) Borrow(_ context.Context, vm VM, until time.Time) (bool, error) 
 	if l == nil || l.Version != vm.Lease.Version || l.Mark.By != "" {
 		return false, nil
 	}
-	l.Mark = ParseMark(StopMark(until))
+	l.Mark = ParseMark(UpdateMark(until))
 	return true, nil
 }
 func (w *world) Begin(_ context.Context, vm VM) error {
