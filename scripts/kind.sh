@@ -430,7 +430,8 @@ test_all() {
   until_ok 120 "the controller lets go of a desktop that Ana started" unmarked "$other"
   until_ok 180 "it runs for Ana" running "$other"
   sleep 30
-  running "$other" && unmarked "$other" || fail "the controller took the desktop from Ana"
+  running "$other" || fail "the controller stopped the desktop that Ana started"
+  unmarked "$other" || fail "the controller took the desktop from Ana again"
   good "$broken" v2 || fail "Ana's desktop did not wait for the free one: $(state "$broken")"
   "$WORK/bin/virtctl" -n "$NS" stop "$other"
 
