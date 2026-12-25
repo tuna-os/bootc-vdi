@@ -1,49 +1,73 @@
 name: release
 
-# Runs for a version tag only. It publishes the controller's image, the plugin,
-# and the index that Corral installs it from. All are signed with the identity
-# that GitHub gives this job (Sigstore), so no key is stored anywhere:
+# Releases main without a maintainer. Once a day, and when release notes land on
+# main, scripts/next-release.sh decides whether a release is due and its version.
+# When the checks have passed, this publishes the controller's image, the plugin and
+# the index that Corral installs it from. The tag comes last, together with the
+# release, so a run that failed is tried again the next day.
 #
-#   https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/tags/TAG
+# To choose the version or write the notes, merge docs/releases/VERSION.md.
+# To pause releases, disable this workflow in the Actions tab.
+#
+# All is signed with the identity that GitHub gives this job (Sigstore), so no key is
+# stored anywhere. It must stay the same, because Corral pins it for updates. So this
+# runs on main, and not on a tag:
+#
+#   https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/heads/main
 #
 # The files beside each binary have the names that Corral looks for.
 
 on:
+  schedule:
+    - cron: "23 3 * * *"
   push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    branches: [main]
+    paths: ["docs/releases/v*.md"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
-  test:
+  decide:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 130
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      version: ${{ steps.next.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - run: go vet ./...
-      - run: go test -race ./...
+      - id: next
+        run: |
+          version=$(scripts/next-release.sh)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - if: steps.next.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/wait-for-checks.sh
 
   publish:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: decide
+    if: needs.decide.outputs.version != ''
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
-      contents: write # the release
+      contents: write # the release and its tag
       packages: write # the image
       id-token: write # the signatures
     env:
+      VERSION: ${{ needs.decide.outputs.version }}
       IMAGE: ghcr.io/${{ github.repository }}
       ISSUER: https://token.actions.githubusercontent.com
       IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
@@ -71,7 +95,7 @@ jobs:
           docker login ghcr.io --username "$GH_USER" --password-stdin <<<"$GH_TOKEN"
           docker buildx create --use
           docker buildx build --platform linux/amd64,linux/arm64 --provenance=mode=max --sbom=true \
-            --build-arg "VERSION=${GITHUB_REF_NAME#v}" --tag "$IMAGE:$GITHUB_REF_NAME" \
+            --build-arg "VERSION=${VERSION#v}" --tag "$IMAGE:$VERSION" \
             --metadata-file built.json --push --file Containerfile .
           image=$IMAGE@$(jq -er '."containerimage.digest"' built.json)
           cosign sign "$image"
@@ -81,7 +105,7 @@ jobs:
       - name: Plugin, YAML and index
         env:
           REF: ${{ steps.image.outputs.ref }}
-        run: scripts/release.sh "$GITHUB_REF_NAME" "$REF" dist
+        run: scripts/release.sh "$VERSION" "$REF" dist
 
       - name: Sign, and verify before anything is published
         env:
@@ -102,4 +126,7 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "bootc-vdi $GITHUB_REF_NAME"
+        run: |
+          notes=(--generate-notes)
+          if [ -f "docs/releases/$VERSION.md" ]; then notes=(--notes-file "docs/releases/$VERSION.md"); fi
+          gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "bootc-vdi $VERSION" "${notes[@]}"
