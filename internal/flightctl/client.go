@@ -123,15 +123,20 @@ func (r Request) Pending() bool {
 
 // Config says how to reach the service.
 type Config struct {
-	Server    string // https://…
-	CAFile    string // empty: the system's CAs
-	TokenFile string // read for each request, because Kubernetes renews it
+	Server       string // https://…
+	CAFile       string // empty: the system's CAs
+	CA           []byte // PEM, instead of CAFile
+	ServerName   string // in the certificate, if it is not the one in Server
+	TokenFile    string // read for each request, because Kubernetes renews it
+	Token        string // instead of TokenFile
+	Organization string // empty: the only one of the account
 }
 
 // Client talks to one Flight Control service.
 type Client struct {
-	base, tokenFile string
-	http            *http.Client
+	base string
+	cfg  Config
+	http *http.Client
 }
 
 // New makes a client. The certificate of the server is always checked.
@@ -140,24 +145,25 @@ func New(cfg Config) (*Client, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("the Flight Control server must be an https:// address, not %q", cfg.Server)
 	}
-	if cfg.TokenFile == "" {
+	if cfg.TokenFile == "" && cfg.Token == "" {
 		return nil, errors.New("a file with the Flight Control token is needed")
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: cfg.ServerName}
 	if cfg.CAFile != "" {
-		pem, err := os.ReadFile(cfg.CAFile)
-		if err != nil {
+		if cfg.CA, err = os.ReadFile(cfg.CAFile); err != nil {
 			return nil, err
 		}
+	}
+	if cfg.CAFile != "" || len(cfg.CA) > 0 {
 		tlsConfig.RootCAs = x509.NewCertPool()
-		if !tlsConfig.RootCAs.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("%s has no certificate", cfg.CAFile)
+		if !tlsConfig.RootCAs.AppendCertsFromPEM(cfg.CA) {
+			return nil, errors.New("the CA of Flight Control has no certificate")
 		}
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
 	return &Client{
-		base: strings.TrimRight(cfg.Server, "/"), tokenFile: cfg.TokenFile,
+		base: strings.TrimRight(cfg.Server, "/"), cfg: cfg,
 		http: &http.Client{
 			Transport: transport, Timeout: 30 * time.Second,
 			// The token must not follow a redirect to another place.
@@ -179,11 +185,20 @@ func (c *Client) call(ctx context.Context, method, path, contentType string, bod
 	if err != nil {
 		return err
 	}
-	token, err := os.ReadFile(c.tokenFile)
-	if err != nil {
-		return fmt.Errorf("reading the Flight Control token: %w", err)
+	token := c.cfg.Token
+	if c.cfg.TokenFile != "" {
+		data, err := os.ReadFile(c.cfg.TokenFile)
+		if err != nil {
+			return fmt.Errorf("reading the Flight Control token: %w", err)
+		}
+		token = string(data)
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	if c.cfg.Organization != "" {
+		query := req.URL.Query()
+		query.Set("org_id", c.cfg.Organization)
+		req.URL.RawQuery = query.Encode()
+	}
 	req.Header.Set("Flightctl-API-Version", "v1beta1")
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
@@ -244,6 +259,19 @@ func list[T any](ctx context.Context, c *Client, path string, query url.Values) 
 // Devices lists the devices with these labels.
 func (c *Client) Devices(ctx context.Context, selector string) ([]Device, error) {
 	return list[Device](ctx, c, "/api/v1/devices", url.Values{"labelSelector": {selector}})
+}
+
+// Device reads one device.
+func (c *Client) Device(ctx context.Context, name string) (Device, error) {
+	var d Device
+	err := c.call(ctx, http.MethodGet, "/api/v1/devices/"+url.PathEscape(name), "", nil, &d)
+	return d, err
+}
+
+// DeleteDevice removes a device from Flight Control. The controller may not do
+// this: it is for an admin's own account.
+func (c *Client) DeleteDevice(ctx context.Context, name string) error {
+	return c.call(ctx, http.MethodDelete, "/api/v1/devices/"+url.PathEscape(name), "", nil, nil)
 }
 
 // Requests lists all requests to join.

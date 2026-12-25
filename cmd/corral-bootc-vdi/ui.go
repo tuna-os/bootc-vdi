@@ -80,6 +80,14 @@ func desktopsPage(all map[string]kube.Status, now time.Time) document {
 		for _, d := range all[ns].Desktops {
 			lines = append(lines, line{rank(d), []string{cut(d.Pool), cut(d.VM), cut(d.State), cut(d.Image), cut(d.Detail)}})
 		}
+		for _, cred := range all[ns].Credentials {
+			if warning := cred.Warning(now); warning != "" {
+				lines = append(lines, line{0, []string{cut(cred.Pool), "", "credential", "", cut(warning)}})
+			}
+		}
+		for _, g := range all[ns].Gone {
+			lines = append(lines, line{1, []string{cut(g.Pool), cut(g.VM), "VM deleted", "", cut("its device " + g.Device + " is left: corral bootc-vdi clean")}})
+		}
 	}
 	if len(lines) == 0 {
 		return document{Kind: "message", Text: "No desktop has joined a fleet. See corral bootc-vdi join --help."}
@@ -128,6 +136,14 @@ func poolsWidget(all map[string]kube.Status, now time.Time) document {
 				r.Value, r.State = fmt.Sprintf("%s, %d failed", r.Value, p.bad), "bad"
 			} else if p.good < p.all {
 				r.State = "warn"
+			}
+			for _, cred := range all[ns].Credentials {
+				if cred.Pool != name || cred.Warning(now) == "" {
+					continue
+				}
+				if r.Value += ", credential ends " + cred.Ends.UTC().Format(time.DateOnly); r.State == "ok" {
+					r.State = "warn"
+				}
 			}
 			rows = append(rows, r)
 		}

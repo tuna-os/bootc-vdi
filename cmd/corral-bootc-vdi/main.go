@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -29,7 +30,7 @@ func metadata() map[string]any {
 		"api": "corral.plugin/v1", "name": "bootc-vdi", "version": version,
 		"description":       "Desktops join Flight Control, and update while nobody uses them",
 		"capabilities":      []string{"cli-command"},
-		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "approve and label devices in Flight Control"},
+		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "delete the devices of deleted VMs with your own account, when you ask for it"},
 		"supportedBackends": []string{"kubevirt"},
 		"ui": map[string]any{
 			"widgets":  []map[string]string{{"id": "pools", "title": "Desktop updates", "icon": "desktop", "command": "ui pools", "refresh": "30s"}},
@@ -39,8 +40,17 @@ func metadata() map[string]any {
 }
 
 type options struct {
-	namespace, context, home string
-	fc                       flightctl.Config
+	namespaces    []string
+	context, home string
+	fc            flightctl.Config
+}
+
+// connect is for commands that work on the pools of one namespace.
+func (o *options) connect() (*kube.Cluster, error) {
+	if len(o.namespaces) != 1 {
+		return nil, errors.New("name one namespace with --namespace")
+	}
+	return kube.Connect(o.context, o.namespaces[0])
 }
 
 func root() *cobra.Command {
@@ -50,10 +60,10 @@ func root() *cobra.Command {
 		Short: "Desktops join Flight Control, and update while nobody uses them",
 	}
 	f := c.PersistentFlags()
-	f.StringVarP(&o.namespace, "namespace", "n", "corral-vms", "Namespace of the pools")
+	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), cleanCmd(o), uiCmd(o))
 	return c
 }
 
@@ -70,7 +80,11 @@ First get the agent's configuration from Flight Control:
 
 join puts it into a Secret and adds it to each desktop as a cloud-init disk. The
 image needs the agent and cloud-init. The controller then starts each free
-desktop, lets it in and stops it again. Run join again after the pool grew.`,
+desktop, lets it in and stops it again.
+
+Run join again after the pool grew. Run it with a new file before the credential
+ends: status warns 30 days before. The new one replaces the old one, and desktops
+that have joined do not need it.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := os.ReadFile(config)
 			if err != nil {
@@ -79,15 +93,27 @@ desktop, lets it in and stops it again. Run join again after the pool grew.`,
 			if len(data) == 0 {
 				return fmt.Errorf("%s is empty", config)
 			}
-			cluster, err := kube.Connect(o.context, o.namespace)
+			ends, err := flightctl.CredentialEnds(data)
+			if err != nil {
+				return fmt.Errorf("%s: %w", config, err)
+			}
+			if !ends.IsZero() && !time.Now().Before(ends) {
+				return fmt.Errorf("the credential in %s ended on %s: request a new one", config, ends.Format(time.DateOnly))
+			}
+			cluster, err := o.connect()
 			if err != nil {
 				return err
 			}
-			names, err := cluster.Join(cmd.Context(), args[0], fleet, data)
+			names, err := cluster.Join(cmd.Context(), args[0], fleet, data, ends)
 			if err != nil {
 				return err
 			}
 			fmt.Printf("%d desktops can join fleet %s\n", len(names), fleet)
+			if ends.IsZero() {
+				fmt.Printf("%s has no certificate in it, so nothing will say when it ends\n", config)
+				return nil
+			}
+			fmt.Printf("New desktops can join until %s\n", ends.Format(time.DateOnly))
 			return nil
 		},
 	}
@@ -103,44 +129,71 @@ desktop, lets it in and stops it again. Run join again after the pool grew.`,
 
 func runCmd(o *options) *cobra.Command {
 	var parallel int
+	var drain bool
 	var timeout, every time.Duration
 	c := &cobra.Command{
 		Use: "run", Args: cobra.NoArgs,
 		Short: "Run the controller (deploy/ runs this in the cluster)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if parallel < 1 || timeout <= 0 || every <= 0 {
-				return errors.New("--parallel, --timeout and --every must be more than 0")
-			}
-			cluster, err := kube.Connect(o.context, o.namespace)
-			if err != nil {
-				return err
+			if parallel < 1 || timeout <= 0 || every <= 0 || len(o.namespaces) == 0 {
+				return errors.New("--parallel, --timeout and --every must be more than 0, and --namespace not empty")
 			}
 			fleets, err := flightctl.New(o.fc)
 			if err != nil {
 				return err
 			}
-			controller := &desk.Controller{
-				Cluster: cluster, Fleets: fleets, Namespace: o.namespace, Parallel: parallel, Timeout: timeout,
-				Now: time.Now, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)), Publish: cluster.Publisher(o.home),
+			log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+			controllers := make([]*desk.Controller, 0, len(o.namespaces))
+			for _, ns := range o.namespaces {
+				cluster, err := kube.Connect(o.context, ns)
+				if err != nil {
+					return err
+				}
+				controllers = append(controllers, &desk.Controller{
+					Cluster: cluster, Fleets: fleets, Namespace: ns, Parallel: parallel, Timeout: timeout,
+					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home), Drain: drain,
+				})
 			}
-			return controller.Run(cmd.Context(), every)
+			var all sync.WaitGroup
+			for _, c := range controllers {
+				all.Go(func() { c.Run(cmd.Context(), every) })
+			}
+			all.Wait()
+			return nil
 		},
 	}
 	c.Flags().StringVar(&o.fc.Server, "server", os.Getenv("FLIGHTCTL_SERVER"), "Address of Flight Control, https://…")
 	c.Flags().StringVar(&o.fc.CAFile, "ca-file", os.Getenv("FLIGHTCTL_CA_FILE"), "Its CA certificate (default: the system's)")
 	c.Flags().StringVar(&o.fc.TokenFile, "token-file", os.Getenv("FLIGHTCTL_TOKEN_FILE"), "File with the token for it")
 	c.Flags().IntVar(&parallel, "parallel", 2, "Desktops of a pool that may join or update at once")
+	c.Flags().BoolVar(&drain, "drain", false, "Finish what has begun, and begin nothing. uninstall sets this")
 	c.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "Longest time for one update")
 	c.Flags().DurationVar(&every, "every", 10*time.Second, "Time between two looks at the desktops")
 	return c
 }
 
 func (o *options) status(ctx context.Context) (map[string]kube.Status, error) {
-	cluster, err := kube.Connect(o.context, o.namespace)
+	cluster, err := kube.Connect(o.context, "")
 	if err != nil {
 		return nil, err
 	}
 	return cluster.ReadStatus(ctx, o.home)
+}
+
+// report is the status of the one namespace that the person named.
+func (o *options) report(ctx context.Context) (kube.Status, error) {
+	if len(o.namespaces) != 1 {
+		return kube.Status{}, errors.New("name one namespace with --namespace")
+	}
+	all, err := o.status(ctx)
+	if err != nil {
+		return kube.Status{}, err
+	}
+	s, ok := all[o.namespaces[0]]
+	if !ok {
+		return s, fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
+	}
+	return s, nil
 }
 
 func statusCmd(o *options) *cobra.Command {
@@ -149,13 +202,9 @@ func statusCmd(o *options) *cobra.Command {
 		Use: "status", Args: cobra.NoArgs,
 		Short: "Show the desktops, their image and what they wait for",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			all, err := o.status(cmd.Context())
+			s, err := o.report(cmd.Context())
 			if err != nil {
 				return err
-			}
-			s, ok := all[o.namespace]
-			if !ok {
-				return fmt.Errorf("no controller has looked at namespace %s yet", o.namespace)
 			}
 			if asJSON {
 				return json.NewEncoder(os.Stdout).Encode(s)
@@ -163,10 +212,18 @@ func statusCmd(o *options) *cobra.Command {
 			if old := stale(s, time.Now()); old != "" {
 				fmt.Fprintln(os.Stderr, old)
 			}
+			for _, cred := range s.Credentials {
+				if warning := cred.Warning(time.Now()); warning != "" {
+					fmt.Fprintln(os.Stderr, "Warning: "+warning)
+				}
+			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "POOL\tDESKTOP\tSTATE\tIMAGE\tDETAIL") //nolint:errcheck // Flush reports it
 			for _, d := range s.Desktops {
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", d.Pool, d.VM, d.State, d.Image, d.Detail) //nolint:errcheck // Flush reports it
+			}
+			for _, g := range s.Gone {
+				fmt.Fprintf(w, "%s\t%s\tVM deleted\t\tits device %s is left: corral bootc-vdi clean\n", g.Pool, g.VM, g.Device) //nolint:errcheck // Flush reports it
 			}
 			return w.Flush()
 		},
@@ -180,7 +237,7 @@ func updateCmd(o *options) *cobra.Command {
 		Use: "update-now DESKTOP", Args: cobra.ExactArgs(1),
 		Short: "Update a desktop now, although a person has it. It restarts",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cluster, err := kube.Connect(o.context, o.namespace)
+			cluster, err := o.connect()
 			if err != nil {
 				return err
 			}

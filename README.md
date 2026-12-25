@@ -29,15 +29,17 @@ each desktop pulls its updates itself.
    podman build -t registry.example.com/bootc-vdi:dev . && podman push registry.example.com/bootc-vdi:dev
    ```
 
-2. Install the controller. Read both files first: they have its rights. Change
-   the image in `controller.yaml`, and `corral-vms` if your pools are in another
-   namespace.
+2. Install the controller. Name the namespace of your pools:
 
    ```sh
-   kubectl apply -f deploy/controller.yaml -f deploy/flightctl-role.yaml
-   kubectl -n flightctl get secret flightctl-ca-bundle -o jsonpath='{.data.ca-bundle\.crt}' | base64 -d > ca.crt
-   kubectl -n bootc-vdi create configmap flightctl-ca --from-file=ca.crt
+   corral bootc-vdi install --namespace corral-vms --image registry.example.com/bootc-vdi:dev
    ```
+
+   It finds Flight Control and copies its CA, shows what the controller may do,
+   and asks. For GitOps, `--dry-run` prints the YAML, which is that of
+   [`deploy/`](deploy/). For pools in more namespaces, name them all:
+   `--namespace desks,labs`. Flags for the controller come after `--`, for
+   example `-- --parallel=5`.
 
 3. Make a fleet in Flight Control with your image. Its selector must have both
    labels. The second one is how updates wait for people:
@@ -65,9 +67,13 @@ and stops it. After that you only change the fleet.
 |---|---|
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi update-now DESKTOP` | Updates a desktop although a person has it. It restarts |
+| `corral bootc-vdi clean` | Removes the devices of deleted desktops from Flight Control |
+| `corral bootc-vdi uninstall` | Takes the controller and its rights away |
 
-Neither needs an account in Flight Control. The controller writes what it did to
-the ConfigMap `bootc-vdi-status` in its own namespace, and they read that.
+`status` and `update-now` need no account in Flight Control. The controller
+writes what it did to the ConfigMap `bootc-vdi-status` in its own namespace, and
+`status` reads that. All commands use `corral-vms`, or the namespace that you give
+with `--namespace`.
 
 Corral shows the same: the widget **Desktop updates** and the page **Desktop
 images** come from this plugin. A person whose desktop has an update waiting sees
@@ -79,10 +85,35 @@ What happens to a desktop:
 
 - **Nobody has it:** the controller reserves it, updates it and gives it back. Two
   of a pool at a time (`--parallel`). Nobody can get it in that time.
-- **A person has it:** it stays as it is, and updates after the person leaves.
+- **A person uses it:** it stays as it is.
+- **A person has it and is away:** Corral has stopped it at the end of their session and
+  keeps it for them. The controller starts it, updates it and stops it again. Corral
+  refuses a start in that time, normally some minutes. The person keeps the desktop
+  and its files. This needs a Corral with the
+  [broker](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#sessions-and-reclaim).
 - **The update fails:** Flight Control's agent goes back to the old version. That
   desktop stays reserved, no other desktop of the pool starts that version, and
   the next change of the fleet repairs it.
+
+### The credential of a pool ends
+
+New desktops join with the credential from step 4, and it has an end date.
+`status` and Corral's screens warn 30 days before. Make a new one and run `join`
+again: it replaces the old one. Desktops that have joined do not need it.
+
+### Desktops that were deleted
+
+Their devices stay in Flight Control, because the controller has no right to
+delete a device. `status` shows them as **VM deleted**. `clean` removes them with
+your own account: the sign-in of the `flightctl` command, or `--server` and
+`--token-file`. It asks first. Before it removes a device, it looks again for the
+VM, and it stops if it cannot tell.
+
+### Uninstall
+
+`uninstall` lets the controller finish the updates that have begun, and then
+removes it and its rights. Desktops, claims and devices stay. A desktop whose
+last update failed stays reserved, and the command says how to give it back.
 
 ## Try it on one machine
 
@@ -90,7 +121,7 @@ What happens to a desktop:
 scripts/kind.sh up      # cluster, KubeVirt, Flight Control, a registry
 scripts/kind.sh image   # a bootc desktop image with the agent
 scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
-scripts/kind.sh test    # people come and go while the image changes
+scripts/kind.sh test    # people come and go while the image changes, then uninstall
 scripts/kind.sh down
 ```
 
@@ -98,6 +129,14 @@ You need Linux with KVM, about 12 GB of memory, 60 GB of disk, and docker,
 kubectl, kind, helm, jq, git, go and podman. The script uses `sudo` for podman
 and for one line in `/etc/hosts`. It is for tests only. The `kind` workflow runs
 the same script.
+
+## Release
+
+A tag like `v0.1.0` starts the `release` workflow. It publishes the controller's
+image, the plugin for Linux and macOS on amd64 and arm64, checksums, and an index
+for `corral marketplace add`. All are signed by the workflow with Sigstore. There
+was no release yet, so only `scripts/release.sh`, which builds the files, was
+tried.
 
 ## License
 

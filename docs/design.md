@@ -82,7 +82,9 @@ the request has the UUID of the board, and KubeVirt sets that UUID. So it knows
 which VM asks:
 
 1. An admin gets one enrollment credential for each pool, with an end date.
-   `corral bootc-vdi join` puts it in a Secret beside the pool's VMs.
+   `corral bootc-vdi join` puts it in a Secret beside the pool's VMs, and writes
+   the end date on the VMs. The controller may not read Secrets, but it reads the
+   VMs already. After that date it starts no desktop to join, and says why.
 2. The controller starts a free VM, and its agent asks to join.
 3. The controller looks for a VM of the pool with that UUID which has not joined
    yet. Only then it approves. It sets the labels, among them the UID of the VM,
@@ -127,13 +129,24 @@ writer wins:
   label off, stops the VM and gives the claim back. Corral gives people the other
   desktops in that time. Corral needed no change for this.
 - **A desktop in use:** the person has the claim, so the controller cannot take
-  it. It takes it after the person leaves. `corral bootc-vdi update-now` is for a
+  it. It takes it after the person gives it back. `corral bootc-vdi update-now` is for a
   person who does not want to wait. The controller writes the version that waits
   on the person's claim, Corral shows a button, and the yes goes on the claim
   too. So it ends when the person leaves, and counts for that version only. The
   contract is in
   [Corral's documentation](https://github.com/tuna-os/corral/blob/main/docs/vdi.md),
   and another update system can use it.
+- **A desktop whose person is away:** at the end of a session, Corral stops a desktop
+  and leaves the claim to its person. If it waited until they give it back, most
+  desktops would never update. So the controller borrows it: it writes the mark on
+  the claim that Corral uses for its own stops (`corral.dev/vdi-release`). While
+  that is there, Corral does not start the desktop or give it to anybody. After 30
+  seconds the controller looks again. If the person was faster, it takes the mark
+  away. Else it updates the desktop, stops it and takes the mark away. The mark has
+  an end, so when the controller dies, Corral stops the desktop and the person can have
+  it. A free desktop of the pool tries each version first. In a pool without a free
+  one, a version that fails does so on one person's desktop. It keeps its old image,
+  and restarts once after their next start.
 - **A version that fails:** the desktop keeps the claim, and no other desktop of
   the pool starts that version. A new version of the fleet repairs it.
 
@@ -142,6 +155,11 @@ updates although a person has kept it for weeks, is not built.
 
 The controller keeps nothing in memory that it needs: the Lease and the labels of
 the device say where it was, so it can restart at any time.
+
+A controller that goes away must not leave a desktop in the middle of this.
+`corral bootc-vdi uninstall` first tells it to finish what it has begun and to
+take no more desktops, and removes it when the labels are off and the claims are
+back.
 
 ### 4. A desktop that is made new each time
 
@@ -177,6 +195,14 @@ from Git, as Flight Control intends. The plugin never writes to a fleet.
 In the dashboard, the plugin's page **Desktop images** shows for each desktop its
 image and what it waits for, failures first. The controller writes that to a
 ConfigMap, so neither Corral nor its users need an account in Flight Control.
+
+A deleted VM leaves its device in Flight Control. The controller finds it by the
+UID of the VM in the device's label, and has no right to delete it. An admin does
+that with `corral bootc-vdi clean` and their own account. The command takes only
+devices that the controller of the same cluster has reported. With a kubeconfig
+for another cluster, all desktops would look deleted. It assumes that one cluster
+uses a Flight Control: a second one with the same namespace would see the devices
+of the first as left over.
 
 ## The computers on the desks
 

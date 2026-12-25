@@ -8,7 +8,7 @@
 #   scripts/kind.sh test    # people come and go while the image changes
 #   scripts/kind.sh down    # delete the cluster and the registry
 #
-# Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, and podman
+# Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, node, and podman
 # through sudo. `up` adds one line to /etc/hosts for the API's name. About 12 GB
 # of memory and 60 GB of disk.
 # This is for tests only: the registry has no TLS and no sign-in.
@@ -19,7 +19,7 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-43e03c3d19c8cf11ed4609628a77b73644354b77}
+CORRAL_COMMIT=${CORRAL_COMMIT:-23c406017ad6b3d594c03660b251b01a3fdd6493}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -29,6 +29,8 @@ NS=desks
 POOL=office
 FLEET=office
 SIZE=2
+PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION:-1.63.0}
+DASHBOARD=127.0.0.1:18006
 # The image has this name everywhere, and the VMs get it from the registry here
 # through a mirror setting. It does not exist on ghcr.io.
 IMAGE=ghcr.io/tuna-os/bootc-vdi-test
@@ -73,13 +75,18 @@ kubevirt() {
 
 # kind's own storage has no snapshots. This is the CSI project's test driver.
 storage() {
-  local from=https://github.com/kubernetes-csi/external-snapshotter dir
-  kubectl apply -k "$from/client/config/crd?ref=$SNAPSHOTTER_VERSION" >/dev/null
-  kubectl apply -k "$from/deploy/kubernetes/snapshot-controller?ref=$SNAPSHOTTER_VERSION" >/dev/null
+  local dir
   dir=$(mktemp -d "$WORK/csi.XXXX")
-  git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir"
-  "$dir/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
-  kubectl apply -f "$dir/examples/csi-storageclass.yaml"
+  # Not with kubectl's own download: it ends after 27 seconds, and has no second try.
+  curl -fsSL --retry 5 --retry-all-errors -o "$dir/snapshotter.tar.gz" \
+    "https://github.com/kubernetes-csi/external-snapshotter/archive/refs/tags/$SNAPSHOTTER_VERSION.tar.gz"
+  mkdir "$dir/snapshotter"
+  tar -xzf "$dir/snapshotter.tar.gz" -C "$dir/snapshotter" --strip-components=1
+  kubectl apply -k "$dir/snapshotter/client/config/crd" >/dev/null
+  kubectl apply -k "$dir/snapshotter/deploy/kubernetes/snapshot-controller" >/dev/null
+  git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir/driver"
+  "$dir/driver/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
+  kubectl apply -f "$dir/driver/examples/csi-storageclass.yaml"
   rm -rf "$dir"
 }
 
@@ -232,17 +239,53 @@ device() { flightctl get devices -l "corral.dev/vm=$1" -o json | jq -e '.items[0
 boot_of() { device "$1" | jq -r .status.systemInfo.bootID; }
 # online VM OLDBOOT: the desktop has started since, and its agent has said so.
 online() { [ -n "$2" ] && [ "$(boot_of "$1")" != "$2" ]; }
+off() { [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Stopped ]; }
+mark_of() { kubectl -n "$NS" get lease "corral-vdi-$1" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-release}'; }
+borrowed() { grep -q " bootc-vdi " <<<"$(mark_of "$1")"; }
+theirs() { [ -z "$(mark_of "$1")" ] && off "$1"; }
+# start_code WHO VM: how Corral answers when a person starts the desktop now.
+start_code() {
+  curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Tailscale-User-Login: $1" "http://$DASHBOARD/api/vdi/desktops/vm/$NS/$2/start"
+}
 members() { kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o name | cut -d/ -f2; }
 one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'; }
+
+# Ana and Ben use Corral's dashboard, each in a browser of their own.
+dashboard() {
+  local node=$WORK/node
+  [ -d "$node/node_modules/playwright" ] ||
+    npm install --silent --no-fund --no-audit --prefix "$node" "playwright@$PLAYWRIGHT_VERSION"
+  "$node/node_modules/.bin/playwright" install --with-deps chromium
+  mkdir -p "$WORK/shots"
+  # A session ends soon after its last screen closes, and never without one.
+  CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_VDI_DISCONNECT_GRACE=5s CORRAL_ADMINS=admin \
+    corral web --addr "$DASHBOARD" >"$WORK/dashboard.log" 2>&1 &
+  # shellcheck disable=SC2064 # this process, and not a later one
+  trap "kill $! 2>/dev/null || true" EXIT
+  until_ok 60 "the dashboard answers" curl -fsS -o /dev/null "http://$DASHBOARD/api/capabilities"
+}
+# person WHO get|full|asked|update|look|start|leave NAME: see person.js.
+person() { NODE_PATH=$WORK/node/node_modules SHOTS=$WORK/shots node "$ROOT/scripts/person.js" "http://$DASHBOARD" "$@"; }
 
 controller() {
   docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
   kind load docker-image bootc-vdi:dev --name "$CLUSTER"
-  sed "s/corral-vms/$NS/; s/args: \[run,/args: [run, --every=5s, --parallel=1,/" "$ROOT/deploy/controller.yaml" | kubectl apply -f -
-  kubectl apply -f "$ROOT/deploy/flightctl-role.yaml"
-  kubectl -n bootc-vdi create configmap flightctl-ca --from-file=ca.crt="$WORK/ca.crt"
-  kubectl -n bootc-vdi rollout status deployment/bootc-vdi --timeout=120s
+  # It finds Flight Control and its CA, and waits until the controller works.
+  desks install --image bootc-vdi:dev --yes -- --every=5s --parallel=1
 }
+
+# credential DAYS: a new credential for the pool, and the pool joins with it.
+credential() {
+  flightctl certificate request --expiration="$1d" --output-dir "$WORK" >"$WORK/agent.yaml"
+  printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n' >>"$WORK/agent.yaml"
+  desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
+  rm -f "$WORK/agent.yaml" "$WORK"/*.key
+}
+# lasts DAYS: the controller knows that the credential is good for so long.
+lasts() { desks status --json | jq -e --argjson days "$1" '.credentials[0].ends | fromdate > now + $days * 86400'; }
+# left_over DEVICE: status says that its desktop was deleted. gone: it does not.
+left_over() { desks status --json | jq -e --arg d "$1" '.gone // [] | any(.device == $d)'; }
+none_left() { desks status --json | jq -e '.gone // [] | length == 0'; }
 
 # can VERB GROUP|- RESOURCE[/SUBRESOURCE] NAMESPACE [NAME]: whether the controller's
 # account may do it. kubectl auth can-i cannot say: it drops the group of a
@@ -297,10 +340,7 @@ pool() {
   say "The pool joins the fleet"
   controller
   rights
-  flightctl certificate request --expiration=1d --output-dir "$WORK" >"$WORK/agent.yaml"
-  printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n' >>"$WORK/agent.yaml"
-  desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
-  rm -f "$WORK/agent.yaml" "$WORK"/*.key
+  credential 1
   for vm in $(members); do
     until_ok 900 "$vm joined by itself and runs the fleet's version" good "$vm" v1
     until_ok 180 "$vm is off and free again" free "$vm"
@@ -308,13 +348,23 @@ pool() {
   [ "$(flightctl get devices -o json | jq '[.items[].metadata.name] | unique | length')" = "$SIZE" ] ||
     fail "the desktops do not have an identity each"
   desks status
+
+  say "A new credential"
+  grep -q "the credential of pool $POOL ends on" <<<"$(desks status 2>&1 >/dev/null)" || fail "no warning that the credential ends in a day"
+  ok "status warns that the credential ends"
+  credential 365
+  until_ok 60 "the new credential replaces it" lasts 300
+  [ -z "$(desks status 2>&1 >/dev/null)" ] || fail "status still warns"
 }
 
 test_all() {
-  local ana other boot broken offered
+  local ana other boot broken
+
+  say "The dashboard"
+  dashboard
 
   say "The image changes while Ana works"
-  vdi assign "$POOL" ana
+  person ana get "$POOL"
   ana=$(desktop_of ana)
   [ -n "$ana" ] || fail "Ana did not get a desktop"
   other=$(members | grep -vx "$ana")
@@ -323,7 +373,8 @@ test_all() {
   fleet v2
   until_ok 60 "the free desktop is reserved for its update" held_by "$other" bootc-vdi
   if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
-  ok "Ben does not get the desktop that updates"
+  person ben full "$POOL"
+  ok "Ben does not get the desktop that updates, and the page offers none"
   until_ok 900 "the free desktop runs the new image" good "$other" v2
   until_ok 180 "the free desktop is free again" free "$other"
   is "$ana" "update waits" || fail "Ana's desktop: $(state "$ana")"
@@ -331,13 +382,13 @@ test_all() {
   [ "$(boot_of "$ana")" = "$boot" ] || fail "Ana's desktop restarted while in use"
   held_by "$ana" ana || fail "Ana lost the desktop"
   ok "Ana's desktop kept its image and did not restart"
-  vdi assign "$POOL" ben
+  person ben get "$POOL"
   held_by "$other" ben || fail "Ben did not get the free desktop"
   ok "Ben gets the other desktop now"
-  vdi unassign "$ana"
+  person ana leave "$ana"
   until_ok 900 "Ana's desktop updated after Ana left" good "$ana" v2
   until_ok 180 "Ana's desktop is free again" free "$ana"
-  vdi unassign "$other"
+  person ben leave "$other"
   until_ok 180 "Ben's desktop is free again" free "$other"
 
   say "A version that fails"
@@ -347,23 +398,58 @@ test_all() {
   [ "$(wc -w <<<"$broken")" = 1 ] || fail "more than one desktop tried the version"
   other=$(members | grep -vx "$broken")
   desks status
-  vdi assign "$POOL" ana
+  person ana get "$POOL"
   held_by "$other" ana || fail "Ana did not get the good desktop"
   ok "Ana gets the good desktop and not the failed one"
   until_ok 300 "Ana's desktop is on" online "$other" "$(boot_of "$other")"
   fleet v2 /etc/corral-good
   until_ok 900 "the next version repairs the failed desktop" good "$broken" v2
   is "$other" "update waits" || fail "Ana's desktop: $(state "$other")"
-  offered=$(kubectl -n "$NS" get lease "corral-vdi-$other" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-update-ready}')
-  [ -n "$offered" ] || fail "Corral cannot show Ana that an update waits"
-  ok "Ana's claim says that version $offered waits"
-  desks update-now "$other"
+  until_ok 60 "the page tells Ana that an update waits" person ana asked "$other"
+  person ana update "$other"
   until_ok 600 "Ana's desktop updates when Ana says so" good "$other" v2
   held_by "$other" ana || fail "Ana lost the desktop"
   desks status
   desks ui pools | jq -e '.kind == "rows" and .rows[0].state == "ok"' >/dev/null || fail "Corral's widget: $(desks ui pools)"
   desks ui desktops | jq -e --argjson n "$SIZE" '.kind == "table" and (.rows | length) == $n' >/dev/null || fail "Corral's page: $(desks ui desktops)"
   ok "the plugin gives Corral its widget and its page"
+
+  say "The image changes while Ana is away"
+  until_ok 180 "the repaired desktop is free" free "$broken"
+  person ana look "$other"
+  until_ok 180 "Ana's desktop goes off after Ana closed the browser" off "$other"
+  held_by "$other" ana || fail "Ana lost the desktop at the end of the session"
+  fleet v2 /etc/corral-away
+  until_ok 1200 "the controller borrows Ana's desktop" borrowed "$other"
+  good "$broken" v2 || fail "Ana's desktop did not wait for the free one: $(state "$broken")"
+  [ "$(start_code ana "$other")" = 409 ] || fail "Ana can start a desktop that updates"
+  until_ok 900 "Ana's desktop updated while Ana was away" good "$other" v2
+  until_ok 180 "it is off, and Ana can have it again" theirs "$other"
+  held_by "$other" ana || fail "Ana lost the desktop"
+  boot=$(boot_of "$other")
+  person ana start "$other"
+  until_ok 300 "Ana starts it again" online "$other" "$boot"
+  good "$other" v2 || fail "Ana's desktop: $(state "$other")"
+
+  say "A desktop is deleted"
+  local gone kept
+  gone=$(device "$broken" | jq -r .metadata.name)
+  kept=$(device "$other" | jq -r .metadata.name)
+  kubectl -n "$NS" delete vm "$broken" --timeout=120s
+  until_ok 60 "status names the device of the deleted desktop" left_over "$gone"
+  if left_over "$kept" >/dev/null; then fail "status calls Ana's desktop deleted"; fi
+  desks clean --yes
+  [ "$(flightctl get devices -o json | jq -r '.items[].metadata.name')" = "$kept" ] || fail "Flight Control does not have Ana's device alone"
+  until_ok 60 "only the device of the deleted desktop is gone" none_left
+
+  say "Uninstall"
+  desks uninstall --yes --wait 15m
+  [ "$(can list kubevirt.io virtualmachines "$NS")" = false ] || fail "the controller still has rights in $NS"
+  [ "$(can patch flightctl.io devices flightctl)" = false ] || fail "the controller still has rights in Flight Control"
+  [ -z "$(kubectl -n bootc-vdi get deployments,pods -o name)" ] || fail "the controller still runs"
+  held_by "$other" ana || fail "Ana lost the desktop"
+  device "$other" >/dev/null || fail "Ana's device is gone"
+  ok "the controller and its rights are gone, and Ana still works"
 }
 
 down() {

@@ -4,6 +4,7 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -81,6 +82,7 @@ func toVM(o *unstructured.Unstructured) desk.VM {
 	if vm.Assigned == "" {
 		vm.Assigned = labels[desk.LabelAssigned]
 	}
+	vm.CredentialEnds, _ = time.Parse(time.RFC3339, notes[desk.AnnoCredentialEnds]) //nolint:errcheck // zero is not known
 	return vm
 }
 
@@ -120,10 +122,32 @@ func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
 			vm.Lease = &desk.Lease{
 				Holder: text(l, "spec", "holderIdentity"), Version: l.GetResourceVersion(),
 				Ready: notes[desk.AnnoUpdateReady], Now: notes[desk.AnnoUpdateNow],
+				Over: notes[desk.AnnoStoppedAt] != "", Began: notes[desk.AnnoBorrowed] != "",
+				Mark: desk.ParseMark(notes[desk.AnnoMark]),
 			}
 			vm.Lease.Since, _ = time.Parse(time.RFC3339Nano, text(l, "spec", "acquireTime")) //nolint:errcheck // zero is very old
 		}
 		out = append(out, vm)
+	}
+	return out, nil
+}
+
+// UIDs lists all VMs of the namespace, in a pool or not.
+func (c *Cluster) UIDs(ctx context.Context) (map[string]bool, error) {
+	out := map[string]bool{}
+	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if list.GetContinue() != "" {
+		return nil, errors.New("the list of the VMs is not complete")
+	}
+	for i := range list.Items {
+		uid := string(list.Items[i].GetUID())
+		if uid == "" {
+			return nil, fmt.Errorf("the VM %s has no UID", list.Items[i].GetName())
+		}
+		out[uid] = true
 	}
 	return out, nil
 }
@@ -183,20 +207,39 @@ func (c *Cluster) Offer(ctx context.Context, vm desk.VM, version string) error {
 	if version == "" {
 		marks = map[string]any{desk.AnnoUpdateReady: nil, desk.AnnoUpdateNow: nil}
 	}
-	return c.mark(ctx, vm.Name, vm.Lease.Version, marks)
+	_, err := c.mark(ctx, vm, marks)
+	return err
 }
 
-// mark changes annotations of a Lease, if it is still at version.
-func (c *Cluster) mark(ctx context.Context, vm, version string, marks map[string]any) error {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": version, "annotations": marks}})
-	if err != nil {
-		return err
-	}
-	_, err = c.dyn.Resource(leases).Namespace(c.ns).Patch(ctx, desk.LeasePrefix+vm, types.MergePatchType, patch, metav1.PatchOptions{})
-	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-		return nil // Corral changed it: the next round looks again
-	}
+// Borrow writes the mark of Corral's own stops and releases on a person's Lease.
+func (c *Cluster) Borrow(ctx context.Context, vm desk.VM, until time.Time) (bool, error) {
+	return c.mark(ctx, vm, map[string]any{desk.AnnoMark: desk.StopMark(until), desk.AnnoBorrowed: nil})
+}
+
+// Begin writes that the borrowed desktop runs for us.
+func (c *Cluster) Begin(ctx context.Context, vm desk.VM) error {
+	_, err := c.mark(ctx, vm, map[string]any{desk.AnnoBorrowed: "true"})
 	return err
+}
+
+// Return takes both marks away.
+func (c *Cluster) Return(ctx context.Context, vm desk.VM) error {
+	_, err := c.mark(ctx, vm, map[string]any{desk.AnnoMark: nil, desk.AnnoBorrowed: nil})
+	return err
+}
+
+// mark changes annotations of a person's Lease. It is false when somebody has
+// changed the Lease since: the next round looks again.
+func (c *Cluster) mark(ctx context.Context, vm desk.VM, marks map[string]any) (bool, error) {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": vm.Lease.Version, "annotations": marks}})
+	if err != nil {
+		return false, err
+	}
+	_, err = c.dyn.Resource(leases).Namespace(c.ns).Patch(ctx, desk.LeasePrefix+vm.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // Release deletes our Lease.

@@ -23,11 +23,11 @@ func text(t *testing.T, d document) string {
 }
 
 func TestDocuments(t *testing.T) {
-	all := map[string]kube.Status{"desks": {Time: now, Desktops: []desk.State{
+	all := map[string]kube.Status{"desks": {Time: now, Report: desk.Report{Desktops: []desk.State{
 		{VM: "office-1", Pool: "office", State: "up to date", Image: "desk:v2"},
 		{VM: "office-2", Pool: "office", State: "failed", Detail: strings.Repeat("é", 300)},
 		{VM: "lab-1", Pool: "lab", State: "update waits"},
-	}}}
+	}}}}
 	page := desktopsPage(all, now)
 	rows := page.Rows.([][]string)
 	if rows[0][1] != "office-2" || len(rows[0][4]) > maxText || rows[2][1] != "office-1" {
@@ -36,6 +36,20 @@ func TestDocuments(t *testing.T) {
 	want := `{"kind":"rows","rows":[{"label":"lab","value":"0 of 1 up to date","state":"warn"},{"label":"office","value":"1 of 2 up to date, 1 failed","state":"bad"}]}`
 	if got := text(t, poolsWidget(all, now)); got != want {
 		t.Error(got)
+	}
+	gone := map[string]kube.Status{"desks": {Time: now, Report: desk.Report{Gone: []desk.Gone{{Device: "abc", VM: "office-3", Pool: "office"}}}}}
+	if got := text(t, desktopsPage(gone, now)); !strings.Contains(got, `"office","office-3","VM deleted","","its device abc is left`) {
+		t.Error(got)
+	}
+	soon := map[string]kube.Status{"desks": {Time: now, Report: desk.Report{
+		Desktops:    []desk.State{{VM: "office-1", Pool: "office", State: "up to date"}},
+		Credentials: []desk.Credential{{Pool: "office", Ends: now.Add(48 * time.Hour)}, {Pool: "lab", Ends: now.Add(9999 * time.Hour)}},
+	}}}
+	if got := text(t, poolsWidget(soon, now)); !strings.Contains(got, `"1 of 1 up to date, credential ends 2026-01-03","state":"warn"`) {
+		t.Error(got)
+	}
+	if got := desktopsPage(soon, now).Rows.([][]string); len(got) != 2 || got[0][0] != "office" || !strings.Contains(got[0][4], "in 2 days") {
+		t.Errorf("%q", got)
 	}
 	later := now.Add(time.Hour)
 	if got := text(t, poolsWidget(all, later)); !strings.Contains(got, "Is it running?") {
@@ -55,7 +69,7 @@ func TestLongPageIsCut(t *testing.T) {
 		many = append(many, desk.State{VM: fmt.Sprint(i), State: "up to date"})
 	}
 	many = append(many, desk.State{VM: "broken", State: "problem"})
-	rows := desktopsPage(map[string]kube.Status{"d": {Time: now, Desktops: many}}, now).Rows.([][]string)
+	rows := desktopsPage(map[string]kube.Status{"d": {Time: now, Report: desk.Report{Desktops: many}}}, now).Rows.([][]string)
 	if len(rows) != maxRows || rows[0][1] != "broken" || rows[maxRows-1][2] != "and 102 more" {
 		t.Errorf("%d %q", len(rows), rows[len(rows)-1])
 	}

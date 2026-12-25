@@ -9,6 +9,7 @@ on:
     paths: &paths
       - .github/workflows/kind.yml
       - scripts/kind.sh
+      - scripts/person.js
       - "**.go"
       - go.sum
       - Containerfile
@@ -58,6 +59,13 @@ jobs:
         run: scripts/kind.sh pool
       - name: People come and go while the image changes
         run: scripts/kind.sh test
+      - name: Keep the pictures of the dashboard
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dashboard
+          path: ~/.cache/bootc-vdi-kind/shots
+          if-no-files-found: ignore
       - name: Say what the cluster did
         if: failure()
         run: |
@@ -65,6 +73,7 @@ jobs:
           export KUBECONFIG="$HOME/.cache/bootc-vdi-kind/kubeconfig"
           df -h /
           free -m
+          tail -n 100 "$HOME/.cache/bootc-vdi-kind/dashboard.log"
           kubectl get pods -A -o wide
           kubectl get vm,vmi,pvc,volumesnapshot,vmclone,vmsnapshot,vmrestore,lease -n desks
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
