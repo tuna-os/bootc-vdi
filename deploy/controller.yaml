@@ -1,0 +1,125 @@
+# The controller, in a namespace of its own: who may run Pods in the namespace of
+# the desktops must not get its account. Change corral-vms if your pools are in
+# another namespace. deploy/flightctl-role.yaml has its rights in Flight Control.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bootc-vdi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bootc-vdi
+  namespace: bootc-vdi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bootc-vdi
+  namespace: corral-vms
+rules:
+  - apiGroups: [kubevirt.io]
+    resources: [virtualmachines, virtualmachineinstances]
+    verbs: [list]
+  - apiGroups: [subresources.kubevirt.io]
+    resources: [virtualmachines/start, virtualmachines/stop]
+    verbs: [update]
+  # Corral's claims. The name of a Lease that does not exist yet cannot be in a
+  # rule, so this covers all Leases of the namespace.
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [list, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bootc-vdi
+  namespace: corral-vms
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bootc-vdi
+subjects:
+  - kind: ServiceAccount
+    name: bootc-vdi
+    namespace: bootc-vdi
+---
+# What the controller did last, for corral bootc-vdi status and Corral's screens.
+# Who may read it sees the desktops and their images, and no names of persons.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bootc-vdi-status
+  namespace: bootc-vdi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bootc-vdi-status
+  namespace: bootc-vdi
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [bootc-vdi-status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bootc-vdi-status
+  namespace: bootc-vdi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bootc-vdi-status
+subjects:
+  - kind: ServiceAccount
+    name: bootc-vdi
+    namespace: bootc-vdi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bootc-vdi
+  namespace: bootc-vdi
+  labels: {app.kubernetes.io/name: bootc-vdi}
+spec:
+  replicas: 1
+  strategy: {type: Recreate} # two at once would let too many desktops update
+  selector:
+    matchLabels: {app.kubernetes.io/name: bootc-vdi}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: bootc-vdi}
+    spec:
+      serviceAccountName: bootc-vdi
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: controller
+          image: bootc-vdi:dev # build it with the Containerfile
+          args: [run, --namespace=corral-vms]
+          env:
+            - name: FLIGHTCTL_SERVER
+              value: https://flightctl-api.flightctl.svc.cluster.local:3443
+            - name: FLIGHTCTL_CA_FILE
+              value: /etc/flightctl-ca/ca.crt
+            # Kubernetes makes this token and renews it. Flight Control accepts
+            # it when it runs in the same cluster, so there is no password.
+            - name: FLIGHTCTL_TOKEN_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: ca, mountPath: /etc/flightctl-ca, readOnly: true}
+      volumes:
+        - name: ca
+          configMap: {name: flightctl-ca}

@@ -1,0 +1,348 @@
+package desk
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/tuna-os/bootc-vdi/internal/flightctl"
+)
+
+// Controller works on the desktops of one namespace.
+type Controller struct {
+	Cluster   Cluster
+	Fleets    Fleets
+	Namespace string
+	Parallel  int           // desktops of a pool that join or update at once
+	Timeout   time.Duration // for one join or one update
+	Now       func() time.Time
+	Log       *slog.Logger
+	Publish   func(context.Context, []State) error // may be nil
+
+	last     map[string]string    // the last state that was logged, by VM UID
+	joinWait map[string]time.Time // when to try a failed join again, by VM UID
+	began    map[string]time.Time // when an update was first seen, by VM UID and version
+}
+
+// staleError is how long a device may still show the error of an older version
+// after it was given a new one.
+const staleError = 3 * time.Minute
+
+// view is one desktop with all that is known about it in this round.
+type view struct {
+	VM
+	device  *flightctl.Device
+	request *flightctl.Request
+	version string // what the fleet wants
+	problem string
+}
+
+func (v view) label(key string) string {
+	if v.device == nil {
+		return ""
+	}
+	return v.device.Metadata.Labels[key]
+}
+func (v view) on() bool     { return v.label(DeviceUpdates) == "on" }
+func (v view) failed() bool { return v.version != "" && v.label(DeviceFailed) == v.version }
+
+// Run works until ctx ends.
+func (c *Controller) Run(ctx context.Context, every time.Duration) error {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		states, err := c.Round(ctx)
+		if states != nil && c.Publish != nil {
+			err = errors.Join(err, c.Publish(ctx, states))
+		}
+		if err != nil && ctx.Err() == nil {
+			c.Log.Error("round", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+	}
+}
+
+// Round looks at every desktop and takes at most one step for each. All that it
+// must remember is in the Lease and in the labels of the device, so it can stop
+// at any point and go on after a restart.
+func (c *Controller) Round(ctx context.Context) ([]State, error) {
+	views, err := c.observe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.last == nil {
+		c.last, c.joinWait, c.began = map[string]string{}, map[string]time.Time{}, map[string]time.Time{}
+	}
+	busy, broken := map[string]int{}, map[string]string{}
+	for _, v := range views {
+		if v.failed() {
+			broken[v.Pool] = v.Name
+		} else if v.ours() {
+			busy[v.Pool]++
+		}
+	}
+	var errs []error
+	states := make([]State, 0, len(views))
+	for _, v := range views {
+		state, detail, err := c.step(ctx, v, busy, broken)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", v.Name, err))
+		}
+		s := State{VM: v.Name, Pool: v.Pool, State: state, Detail: detail}
+		if v.device != nil {
+			s.Image = v.device.Status.OS.Image
+		}
+		states = append(states, s)
+		if line := state + detail; line != c.last[v.UID] {
+			c.last[v.UID] = line
+			c.Log.Info(state, "vm", v.Name, "pool", v.Pool, "detail", detail)
+		}
+	}
+	return states, errors.Join(errs...)
+}
+
+func (c *Controller) observe(ctx context.Context) ([]view, error) {
+	vms, err := c.Cluster.VMs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing the desktops: %w", err)
+	}
+	if len(vms) == 0 {
+		return nil, nil
+	}
+	devices, err := c.Fleets.Devices(ctx, DeviceSpace+"="+c.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("listing the devices: %w", err)
+	}
+	requests, err := c.Fleets.Requests(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing the requests to join: %w", err)
+	}
+	byUID := map[string][]*flightctl.Device{}
+	for i := range devices {
+		uid := devices[i].Metadata.Labels[DeviceVMUID]
+		byUID[uid] = append(byUID[uid], &devices[i])
+	}
+	boards := map[string]int{}
+	for _, vm := range vms {
+		boards[vm.BoardUUID]++
+	}
+	versions := map[string]string{}
+	views := make([]view, 0, len(vms))
+	for _, vm := range vms {
+		v := view{VM: vm}
+		if _, ok := versions[vm.Fleet]; !ok {
+			version, err := c.Fleets.FleetVersion(ctx, vm.Fleet)
+			if err != nil && !errors.Is(err, flightctl.ErrNotFound) {
+				return nil, fmt.Errorf("reading fleet %s: %w", vm.Fleet, err)
+			}
+			versions[vm.Fleet] = version
+		}
+		v.version = versions[vm.Fleet]
+		var pending []*flightctl.Request
+		for i := range requests {
+			if requests[i].Pending() && sameUUID(requests[i].BoardUUID(), vm.BoardUUID) {
+				pending = append(pending, &requests[i])
+			}
+		}
+		switch joined := byUID[vm.UID]; {
+		case len(joined) > 1:
+			v.problem = "Flight Control has two devices for this VM: delete the wrong one"
+		case len(joined) == 1:
+			v.device = joined[0]
+			if len(pending) > 0 {
+				// A new disk, or somebody who pretends to be this VM.
+				c.Log.Warn("refused a second request to join for a VM that has joined", "vm", vm.Name, "request", pending[0].Metadata.Name)
+			}
+		case len(pending) > 1:
+			v.problem = "two devices ask to join as this VM: none is let in"
+		case len(pending) == 1 && boards[vm.BoardUUID] > 1:
+			v.problem = "another VM has the same board UUID: it cannot be told apart"
+		case len(pending) == 1:
+			v.request = pending[0]
+		}
+		if v.version == "" && v.problem == "" {
+			v.problem = "fleet " + vm.Fleet + " does not exist or has no version yet"
+		}
+		views = append(views, v)
+	}
+	return views, nil
+}
+
+func (c *Controller) step(ctx context.Context, v view, busy map[string]int, broken map[string]string) (string, string, error) {
+	switch {
+	case v.problem != "":
+		return "problem", v.problem, nil
+	case v.ours() && v.Assigned != "":
+		// Corral assigned it by hand in the moment when we took it.
+		if v.on() {
+			break // too late: finish first
+		}
+		return "given back", "", c.Cluster.Release(ctx, v.VM)
+	}
+	if v.device == nil {
+		return c.join(ctx, v, busy)
+	}
+	if v.on() {
+		return c.finish(ctx, v)
+	}
+	return c.idle(ctx, v, busy, broken)
+}
+
+// take gets the Lease, or says why not.
+func (c *Controller) take(ctx context.Context, v view, busy map[string]int, state string) (string, string, error) {
+	if busy[v.Pool] >= max(c.Parallel, 1) {
+		return state, "for its turn", nil
+	}
+	got, err := c.Cluster.Acquire(ctx, v.VM)
+	if err != nil || !got {
+		return state, "for the desktop to be free", err
+	}
+	busy[v.Pool]++
+	return "reserved", "", nil
+}
+
+func (c *Controller) timedOut(v view) bool {
+	return v.ours() && c.Now().Sub(v.Lease.Since) > c.Timeout
+}
+
+// join lets a new desktop into Flight Control. A free one is started for it.
+func (c *Controller) join(ctx context.Context, v view, busy map[string]int) (string, string, error) {
+	if v.request != nil && v.Ready && (v.ours() || v.taken()) {
+		updates := "on" // take the fleet's version now, before a person gets it
+		if !v.ours() {
+			updates = "off"
+		}
+		return "let in", v.request.Metadata.Name, c.Fleets.Approve(ctx, v.request.Metadata.Name, map[string]string{
+			DevicePool: v.Pool, DeviceSpace: c.Namespace, DeviceVM: v.Name, DeviceVMUID: v.UID, DeviceUpdates: updates,
+		})
+	}
+	switch {
+	case v.taken():
+		return "not joined", "it asks when the person's desktop starts next", nil
+	case !v.ours():
+		if c.Now().Before(c.joinWait[v.UID]) {
+			return "not joined", "it did not ask in time: is the agent in the image, and cloud-init on?", nil
+		}
+		return c.take(ctx, v, busy, "waits to join")
+	case c.timedOut(v):
+		c.joinWait[v.UID] = c.Now().Add(time.Hour)
+		return c.giveBack(ctx, v, "not joined")
+	case v.Stopped:
+		return "starting", "to join", c.Cluster.Start(ctx, v.Name)
+	}
+	return "joining", "", nil
+}
+
+// finish waits for an update that has begun, and then takes the desktop out of
+// the fleet, so that the next version waits for us again.
+func (c *Controller) finish(ctx context.Context, v view) (string, string, error) {
+	if !v.ours() && !v.taken() {
+		// The person who said "update now" has left. Nobody may get it yet.
+		if got, err := c.Cluster.Acquire(ctx, v.VM); err != nil || !got {
+			return "updating", "", err
+		}
+		return "updating", "reserved", nil
+	}
+	name, key := v.device.Metadata.Name, v.UID+" "+v.version
+	if v.taken() && !v.said(v.version) && v.device.TemplateVersion() != v.version {
+		// The fleet changed after the person said yes to an older version.
+		return "update waits", "a person has this desktop", c.Fleets.SetLabels(ctx, name, map[string]string{DeviceUpdates: "off"})
+	}
+	if v.device.Runs(v.version) {
+		delete(c.began, key)
+		return "updated", "to version " + v.version, c.Fleets.SetLabels(ctx, name, map[string]string{DeviceUpdates: "off", DeviceFailed: ""})
+	}
+	if c.began[key].IsZero() {
+		c.began[key] = c.Now()
+	}
+	why := v.device.UpdateError()
+	if v.device.TemplateVersion() != v.version || c.Now().Sub(c.began[key]) < staleError {
+		why = "" // it can be an older version's
+	}
+	if why == "" && c.timedOut(v) {
+		why = "it did not finish in " + c.Timeout.String()
+	}
+	if why != "" {
+		delete(c.began, key)
+		return "failed", why, c.Fleets.SetLabels(ctx, name, map[string]string{DeviceUpdates: "off", DeviceFailed: v.version})
+	}
+	if v.Stopped && v.ours() {
+		return "starting", "to update", c.Cluster.Start(ctx, v.Name)
+	}
+	return "updating", "to version " + v.version, nil
+}
+
+// idle is for a desktop that is not in the fleet now.
+func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, broken map[string]string) (string, string, error) {
+	on := map[string]string{DeviceUpdates: "on", DeviceFailed: ""}
+	switch {
+	case v.failed():
+		// Its agent tries the same version again at the next start, so a
+		// person must not get it. It stays reserved until the fleet changes.
+		if !v.ours() && !v.taken() {
+			_, err := c.Cluster.Acquire(ctx, v.VM)
+			return "failed", "reserved", err
+		}
+		if v.ours() && !v.Stopped {
+			return "failed", "", c.Cluster.Stop(ctx, v.Name)
+		}
+		return "failed", "version " + v.version + ": change the fleet to go on", nil
+	case v.device.TemplateVersion() == v.version:
+		if v.Lease != nil && v.Lease.Ready != "" && v.device.Runs(v.version) {
+			return "up to date", "", c.Cluster.Offer(ctx, v.VM, "")
+		}
+		if !v.ours() {
+			return "up to date", "", nil
+		}
+		if v.device.Metadata.Owner != "" {
+			return "updated", "leaving the fleet", nil
+		}
+		if !v.device.Runs(v.version) {
+			// The fleet changed just before the desktop left it.
+			return "updating", "to version " + v.version, c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
+		}
+		return c.giveBack(ctx, v, "up to date")
+	case v.taken():
+		if v.said(v.version) {
+			return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
+		}
+		if v.Lease != nil && v.Lease.Ready != v.version && broken[v.Pool] == "" {
+			return "update waits", "a person has this desktop", c.Cluster.Offer(ctx, v.VM, v.version)
+		}
+		return "update waits", "a person has this desktop", nil
+	case !v.ours() && v.device.Pending():
+		// It restarts at some point after its next start. The person who said yes
+		// to that has left, so it does not wait for its turn.
+		_, err := c.Cluster.Acquire(ctx, v.VM)
+		return "reserved", "to finish an update", err
+	case broken[v.Pool] != "" && !v.ours():
+		return "update waits", broken[v.Pool] + " failed with this version", nil
+	case !v.ours():
+		return c.take(ctx, v, busy, "update waits")
+	case v.label(DeviceFailed) != "" || c.timedOut(v):
+		// Reserved since an older version failed. The time for this one starts
+		// now.
+		if err := c.Cluster.Renew(ctx, v.VM); err != nil {
+			return "reserved", "", err
+		}
+		return "reserved", "for a new version", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, map[string]string{DeviceFailed: ""})
+	case v.Stopped:
+		return "starting", "to update", c.Cluster.Start(ctx, v.Name)
+	}
+	return "updating", "to version " + v.version, c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
+}
+
+// giveBack stops the desktop, as Corral does at the end of a claim, and then
+// lets people have it.
+func (c *Controller) giveBack(ctx context.Context, v view, state string) (string, string, error) {
+	if !v.Stopped {
+		return state, "stopping", c.Cluster.Stop(ctx, v.Name)
+	}
+	return state, "", c.Cluster.Release(ctx, v.VM)
+}

@@ -1,34 +1,44 @@
 #!/usr/bin/env bash
-# kind.sh: Flight Control and KubeVirt together in one kind cluster, to
-# try docs/design.md (desktops from bootc images) on one machine.
+# kind.sh: Flight Control, KubeVirt and Corral together in one kind cluster, to
+# try this plugin on one machine. docs/design.md says what it is for.
 #
 #   scripts/kind.sh up      # cluster, KubeVirt, Flight Control, a registry
-#   scripts/kind.sh image   # a bootc image with the agent, and its disk
-#   scripts/kind.sh test    # two VMs from that disk join, then update
+#   scripts/kind.sh image   # a bootc desktop image with the agent
+#   scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
+#   scripts/kind.sh test    # people come and go while the image changes
 #   scripts/kind.sh down    # delete the cluster and the registry
 #
-# Needs Linux, docker, kubectl, kind, helm, jq, qemu-img, and podman
-# through sudo (bootc install partitions a disk, so it must be root). `up` adds
-# one line to /etc/hosts for the API's name. About 12 GB of memory.
+# Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, and podman
+# through sudo. `up` adds one line to /etc/hosts for the API's name. About 12 GB
+# of memory and 60 GB of disk.
 # This is for tests only: the registry has no TLS and no sign-in.
 set -euo pipefail
 
 CLUSTER=${CLUSTER:-bootc-vdi}
 KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
+CSI_VERSION=${CSI_VERSION:-v1.18.0}
+SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
+CORRAL_COMMIT=${CORRAL_COMMIT:-43e03c3d19c8cf11ed4609628a77b73644354b77}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
 API=https://api.$DOMAIN:30443
 REGISTRY=$CLUSTER-registry
 NS=desks
-POOL=desk
-FLEET=corral-$POOL
+POOL=office
+FLEET=office
+SIZE=2
+# The image has this name everywhere, and the VMs get it from the registry here
+# through a mirror setting. It does not exist on ghcr.io.
+IMAGE=ghcr.io/tuna-os/bootc-vdi-test
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 export KUBECONFIG=$WORK/kubeconfig
 export XDG_CONFIG_HOME=$WORK/config # keeps this sign-in apart from your own
+export CORRAL_PLUGIN_DIR=$WORK/plugins
 PATH=$WORK/bin:$PATH
-mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME"
+mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME" "$CORRAL_PLUGIN_DIR"
 
 say() { printf '\n== %s (%ss)\n' "$*" "$SECONDS"; }
 ok() { echo "ok - $*"; }
@@ -54,8 +64,51 @@ kubevirt() {
   kubectl apply -f "$from/kubevirt-operator.yaml" >/dev/null
   kubectl apply -f "$from/kubevirt-cr.yaml"
   # With this set, KubeVirt does not use /dev/kvm even where there is one.
-  [ -e /dev/kvm ] || kubectl -n kubevirt patch kubevirt kubevirt --type merge \
-    -p '{"spec":{"configuration":{"developerConfiguration":{"useEmulation":true}}}}'
+  local emulate=true
+  [ ! -e /dev/kvm ] || emulate=false
+  # Corral's clones are KubeVirt snapshots.
+  kubectl -n kubevirt patch kubevirt kubevirt --type merge \
+    -p '{"spec":{"configuration":{"developerConfiguration":{"useEmulation":'$emulate',"featureGates":["Snapshot"]}}}}'
+}
+
+# kind's own storage has no snapshots. This is the CSI project's test driver.
+storage() {
+  local from=https://github.com/kubernetes-csi/external-snapshotter dir
+  kubectl apply -k "$from/client/config/crd?ref=$SNAPSHOTTER_VERSION" >/dev/null
+  kubectl apply -k "$from/deploy/kubernetes/snapshot-controller?ref=$SNAPSHOTTER_VERSION" >/dev/null
+  dir=$(mktemp -d "$WORK/csi.XXXX")
+  git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir"
+  "$dir/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
+  kubectl apply -f "$dir/examples/csi-storageclass.yaml"
+  rm -rf "$dir"
+}
+
+# The names of this test, for the VMs too.
+dns() {
+  local names file=$WORK/Corefile
+  names="$(node_ip) agent-api.$DOMAIN"
+  kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' >"$file"
+  grep -q "agent-api" "$file" ||
+    sed -i "s/^ *kubernetes .*/    hosts {\n        $names\n        fallthrough\n    }\n&/" "$file"
+  kubectl -n kube-system create configmap coredns --from-file=Corefile="$file" --dry-run=client -o yaml |
+    kubectl replace -f -
+  kubectl -n kube-system rollout restart deployment coredns
+}
+
+# Corral from its source, and this plugin.
+corral_tools() {
+  local dir=$WORK/corral
+  [ -d "$dir" ] || git clone -q --filter=blob:none https://github.com/tuna-os/corral "$dir"
+  git -C "$dir" checkout -q "$CORRAL_COMMIT"
+  (cd "$dir" && export GOTOOLCHAIN=auto && go build -o "$WORK/bin/corral" . &&
+    go build -tags bootc -o "$CORRAL_PLUGIN_DIR/" ./cmd/corral-bootc ./cmd/corral-vdi)
+  (cd "$ROOT" && CGO_ENABLED=0 go build -o "$CORRAL_PLUGIN_DIR/" ./cmd/corral-bootc-vdi)
+  # Corral starts and stops VMs with it.
+  curl -fsSL -o "$WORK/bin/virtctl" \
+    "https://github.com/kubevirt/kubevirt/releases/download/$KUBEVIRT_VERSION/virtctl-$KUBEVIRT_VERSION-linux-amd64"
+  chmod +x "$WORK/bin/virtctl"
+  corral context add test --backend kubevirt --context "kind-$CLUSTER"
+  corral context use test
 }
 
 flight_control() {
@@ -107,8 +160,12 @@ up() {
     docker run -d --name "$REGISTRY" --network kind docker.io/library/registry:2 >/dev/null
   sudo sed -i "/ api\.$DOMAIN$/d" /etc/hosts
   echo "$(node_ip) api.$DOMAIN" | sudo tee -a /etc/hosts
-  say "KubeVirt and Flight Control"
+  say "Corral and the plugin"
+  corral_tools
+  say "KubeVirt, storage and Flight Control"
+  dns
   kubevirt
+  storage
   flight_control
   kubectl -n kubevirt wait kv/kubevirt --for condition=Available --timeout=10m
   get_cli
@@ -122,18 +179,14 @@ image() {
   say "Image with the agent"
   cat >"$dir/registry.conf" <<CONF
 [[registry]]
-location = "$reg"
+prefix = "$IMAGE"
+location = "$IMAGE"
+[[registry.mirror]]
+location = "$reg/${IMAGE#*/}"
 insecure = true
 CONF
-  # Refuses for two minutes after a fleet delivers /etc/corral-refuse. See
-  # refusing_hook below.
-  cat >"$dir/refuse" <<'SH'
-#!/bin/sh
-[ -e /etc/corral-refuse ] || exit 0
-age=$(($(date +%s) - $(stat -c %Y /etc/corral-refuse)))
-[ "$age" -gt 120 ]
-SH
-  echo '- run: /usr/libexec/corral-refuse' >"$dir/refuse.yaml"
+  # A version that brings /etc/corral-bad fails, and the agent goes back.
+  echo '- run: /usr/bin/test ! -e /etc/corral-bad' >"$dir/bad.yaml"
   # The agent must have the service's version. Their repository has release
   # candidates too, and a 1.4 service refuses a 1.5 agent.
   cat >"$dir/Containerfile" <<FILE
@@ -143,171 +196,174 @@ RUN dnf -y config-manager --add-repo https://rpm.flightctl.io/flightctl-epel.rep
     systemctl enable flightctl-agent.service && \\
     ln -s ../cloud-init.target /usr/lib/systemd/system/default.target.wants
 COPY registry.conf /etc/containers/registries.conf.d/50-corral-test.conf
-COPY --chmod=755 refuse /usr/libexec/corral-refuse
-COPY refuse.yaml /usr/lib/flightctl/hooks.d/beforeupdating/10-corral.yaml
+COPY bad.yaml /usr/lib/flightctl/hooks.d/afterupdating/90-corral.yaml
 FILE
-  sudo podman build -q -t "$reg/desk:v1" "$dir"
-  printf 'FROM %s/desk:v1\nRUN echo 2 >/usr/share/corral-version\n' "$reg" |
-    sudo podman build -q -t "$reg/desk:v2" --pull=never -
-  sudo podman push -q --tls-verify=false "$reg/desk:v1"
-  sudo podman push -q --tls-verify=false "$reg/desk:v2"
-
-  say "Disk that never runs before it is copied"
-  truncate -s 12G "$dir/disk.raw"
-  sudo podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
-    -v /var/lib/containers:/var/lib/containers -v /dev:/dev -v "$dir:/out" "$reg/desk:v1" \
-    bootc install to-disk --generic-image --via-loopback --filesystem xfs --wipe \
-    --target-imgref "$reg/desk:v1" --karg console=tty0 --karg console=ttyS0 \
-    --karg systemd.journald.forward_to_console=1 /out/disk.raw
-  qemu-img convert -O qcow2 "$dir/disk.raw" "$dir/disk.qcow2"
-  rm "$dir/disk.raw"
-  # KubeVirt runs QEMU as user 107.
-  printf 'FROM scratch\nCOPY --chown=107:107 disk.qcow2 /disk/\n' >"$dir/Dockerfile.disk"
-  docker build -q -t localhost/corral-desk-disk:test -f "$dir/Dockerfile.disk" "$dir"
-  kind load docker-image localhost/corral-desk-disk:test --name "$CLUSTER"
+  local name=$reg/${IMAGE#*/}
+  sudo podman build -q -t "$name:v1" "$dir"
+  printf 'FROM %s:v1\nRUN echo 2 >/usr/share/corral-version\n' "$name" |
+    sudo podman build -q -t "$name:v2" --pull=never -
+  sudo podman push -q --tls-verify=false "$name:v1"
+  sudo podman push -q --tls-verify=false "$name:v2"
   rm -r "$dir"
 }
 
-# desk NAME: a VM on its own copy of the disk. All of them get one enrollment
-# credential, from a Secret.
-desk() {
-  kubectl apply -f - <<YAML
-apiVersion: kubevirt.io/v1
-kind: VirtualMachine
-metadata: {name: $1, namespace: $NS}
-spec:
-  runStrategy: Always
-  template:
-    metadata: {labels: {corral.dev/vdi-pool: $POOL}}
-    spec:
-      domain:
-        cpu: {cores: 2}
-        memory: {guest: 2Gi}
-        devices:
-          disks:
-            - {name: root, disk: {bus: virtio}}
-            - {name: join, disk: {bus: virtio}}
-          interfaces: [{name: default, masquerade: {}}]
-          rng: {}
-      networks: [{name: default, pod: {}}]
-      volumes:
-        - name: root
-          containerDisk: {image: localhost/corral-desk-disk:test, imagePullPolicy: Never}
-        - name: join
-          cloudInitNoCloud: {secretRef: {name: $POOL-join}}
-YAML
-}
-
-join_secret() {
-  flightctl certificate request --expiration=1d --output-dir "$WORK" >"$WORK/agent.yaml"
-  printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n' >>"$WORK/agent.yaml"
-  cat >"$WORK/userdata" <<YAML
-#cloud-config
-write_files:
-  - path: /etc/hosts
-    append: true
-    content: "$(node_ip) agent-api.$DOMAIN\n"
-  - path: /etc/flightctl/config.yaml
-    permissions: "0600"
-    encoding: b64
-    content: $(base64 -w0 "$WORK/agent.yaml")
-YAML
-  kubectl -n "$NS" create secret generic "$POOL-join" --from-file=userdata="$WORK/userdata"
-  rm -f "$WORK/agent.yaml" "$WORK/userdata" "$WORK"/*.key
-}
-
-# fleet IMAGE [FILE]: every desktop with corral.dev/updates=on gets IMAGE, and
-# the files in the list.
+# fleet IMAGE [FILE]: the version that the desktops should have.
 fleet() {
-  jq -n --arg name "$FLEET" --arg pool "$POOL" --arg image "$1" --argjson files "${2:-[]}" '{
+  jq -n --arg name "$FLEET" --arg pool "$POOL" --arg image "$IMAGE:$1" --arg file "${2:-}" '{
     apiVersion: "flightctl.io/v1beta1", kind: "Fleet", metadata: {name: $name},
     spec: {
       selector: {matchLabels: {"corral.dev/pool": $pool, "corral.dev/updates": "on"}},
       template: {spec: ({os: {image: $image}} +
-        if $files == [] then {} else {config: [{name: "files", inline: $files}]} end)}}}' |
+        if $file == "" then {} else {config: [{name: "files", inline: [{path: $file, content: "1"}]}]} end)}}}' |
     flightctl apply -f -
 }
 
-requests() { flightctl get enrollmentrequests -o json; }
-two_requests() { [ "$(requests | jq '.items | length')" -ge 2 ]; }
-uuid_of_vm() { kubectl -n "$NS" get vmi "$1" -o jsonpath='{.spec.domain.firmware.uuid}'; }
-# The device whose board has VM $1's UUID. KubeVirt sets that UUID, so it says
-# which VM asks to join.
-device_of() {
-  local uuid
-  uuid=$(uuid_of_vm "$1")
-  requests | jq -er --arg u "$uuid" '.items[]
-    | select((.spec.deviceStatus.systemInfo.productUuid // "" | ascii_downcase) == ($u | ascii_downcase))
-    | .metadata.name'
-}
-device() { flightctl get "device/$1" -o json; }
-runs_image() { device "$1" | jq -e --arg i "$2" '.status.os.image == $i and .status.updated.status == "UpToDate"'; }
+vdi() { corral vdi -n "$NS" "$@"; }
+desks() { corral bootc-vdi -n "$NS" "$@"; }
+state() { desks status --json | jq -r --arg vm "$1" '.desktops[] | select(.vm == $vm) | .state'; }
+image_of() { desks status --json | jq -r --arg vm "$1" '.desktops[] | select(.vm == $vm) | .image'; }
+is() { [ "$(state "$1")" = "$2" ]; }
+good() { is "$1" "up to date" && [ "$(image_of "$1")" = "$IMAGE:$2" ]; }
+holder() { kubectl -n "$NS" get lease "corral-vdi-$1" --ignore-not-found -o jsonpath='{.spec.holderIdentity}'; }
+free() { [ -z "$(holder "$1")" ] && [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Stopped ]; }
+desktop_of() { kubectl -n "$NS" get leases -o json | jq -r --arg who "$1" '.items[] | select(.spec.holderIdentity == $who) | .metadata.name | ltrimstr("corral-vdi-")'; }
+held_by() { [ "$(holder "$1")" = "$2" ]; }
+device() { flightctl get devices -l "corral.dev/vm=$1" -o json | jq -e '.items[0]'; }
 boot_of() { device "$1" | jq -r .status.systemInfo.bootID; }
-version_of() { device "$1" | jq -r .status.config.renderedVersion; }
-newer_than() { [ "$(version_of "$1")" -gt "$2" ]; }
-owned() { [ "$(device "$1" | jq -r '.metadata.owner // ""')" = "$2" ]; }
-# updates DEVICE on|off: Corral would turn this off while a person uses it.
-updates() {
-  device "$1" | jq --arg v "$2" '.metadata.labels["corral.dev/updates"] = $v
-    | del(.status, .metadata.resourceVersion)' | flightctl apply -f -
+# online VM OLDBOOT: the desktop has started since, and its agent has said so.
+online() { [ -n "$2" ] && [ "$(boot_of "$1")" != "$2" ]; }
+members() { kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o name | cut -d/ -f2; }
+one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'; }
+
+controller() {
+  docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
+  kind load docker-image bootc-vdi:dev --name "$CLUSTER"
+  sed "s/corral-vms/$NS/; s/args: \[run,/args: [run, --every=5s, --parallel=1,/" "$ROOT/deploy/controller.yaml" | kubectl apply -f -
+  kubectl apply -f "$ROOT/deploy/flightctl-role.yaml"
+  kubectl -n bootc-vdi create configmap flightctl-ca --from-file=ca.crt="$WORK/ca.crt"
+  kubectl -n bootc-vdi rollout status deployment/bootc-vdi --timeout=120s
 }
-summary() {
-  flightctl get devices -o json | jq -r '.items[] | [.metadata.alias // .metadata.name[0:12], .metadata.owner // "-",
-    .status.os.image, .status.config.renderedVersion, .status.updated.status, .status.summary.status,
-    (.status.updated.info // .status.summary.info // "")] | @tsv'
+
+# can VERB GROUP|- RESOURCE[/SUBRESOURCE] NAMESPACE [NAME]: whether the controller's
+# account may do it. kubectl auth can-i cannot say: it drops the group of a
+# resource that this cluster does not serve, and Flight Control's are such.
+can() {
+  jq -n --arg verb "$1" --arg group "${2#-}" --arg what "$3" --arg ns "$4" --arg name "${5:-}" '
+    {apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: {
+      user: "system:serviceaccount:bootc-vdi:bootc-vdi",
+      groups: ["system:serviceaccounts", "system:serviceaccounts:bootc-vdi", "system:authenticated"],
+      resourceAttributes: {verb: $verb, group: $group, namespace: $ns, name: $name,
+        resource: ($what / "/")[0], subresource: (($what / "/")[1] // "")}}}' |
+    kubectl create -f - -o jsonpath='{.status.allowed}'
+}
+rights() {
+  local x may
+  while read -r may x; do
+    # shellcheck disable=SC2086 # a list of words
+    [ "$(can $x)" = "$may" ] || fail "may the controller $x? It should be $may"
+  done <<RIGHTS
+true list kubevirt.io virtualmachines $NS
+true patch flightctl.io devices flightctl
+true update flightctl.io enrollmentrequests/approval flightctl
+true patch - configmaps bootc-vdi bootc-vdi-status
+false get - secrets $NS
+false get - configmaps $NS
+false patch - configmaps bootc-vdi flightctl-ca
+false create - pods $NS
+false create - pods bootc-vdi
+false patch kubevirt.io virtualmachines $NS
+false delete kubevirt.io virtualmachines $NS
+false update flightctl.io fleets flightctl
+false patch flightctl.io fleets flightctl
+false delete flightctl.io devices flightctl
+false get flightctl.io devices/console flightctl
+false create flightctl.io certificatesigningrequests flightctl
+RIGHTS
+  ok "the controller has the rights that it needs, and no others"
+}
+
+pool() {
+  local key vm
+  kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+  fleet v1
+
+  say "Corral makes a pool from the image"
+  ssh-keygen -q -t ed25519 -N '' -f "$WORK/ssh" <<<y >/dev/null
+  key=$(cat "$WORK/ssh.pub")
+  CORRAL_REGISTRY_MIRROR=$(registry) vdi pool create "$POOL" --image "$IMAGE:v1" --size "$SIZE" \
+    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$key"
+  [ "$(members | wc -l)" = "$SIZE" ] || fail "the pool does not have $SIZE desktops"
+
+  say "The pool joins the fleet"
+  controller
+  rights
+  flightctl certificate request --expiration=1d --output-dir "$WORK" >"$WORK/agent.yaml"
+  printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n' >>"$WORK/agent.yaml"
+  desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
+  rm -f "$WORK/agent.yaml" "$WORK"/*.key
+  for vm in $(members); do
+    until_ok 900 "$vm joined by itself and runs the fleet's version" good "$vm" v1
+    until_ok 180 "$vm is off and free again" free "$vm"
+  done
+  [ "$(flightctl get devices -o json | jq '[.items[].metadata.name] | unique | length')" = "$SIZE" ] ||
+    fail "the desktops do not have an identity each"
+  desks status
 }
 
 test_all() {
-  local reg a b boot was
-  reg=$(registry)
-  kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
-  fleet "$reg/desk:v1"
-  join_secret
+  local ana other boot broken offered
 
-  say "Two VMs from one disk"
-  desk one
-  desk two
-  until_ok 300 "both ask to join" two_requests
-  a=$(device_of one) || fail "no request has the UUID of VM one"
-  b=$(device_of two) || fail "no request has the UUID of VM two"
-  [ "$a" != "$b" ] || fail "both VMs have the same identity"
-  ok "each VM has its own identity, and Corral can tell which VM asks"
-  for d in "$a" "$b"; do
-    flightctl approve -l "corral.dev/pool=$POOL" -l corral.dev/updates=on --replace-labels "enrollmentrequest/$d"
-  done
-  until_ok 300 "one runs the fleet's image" runs_image "$a" "$reg/desk:v1"
-  until_ok 300 "two runs the fleet's image" runs_image "$b" "$reg/desk:v1"
-  summary
+  say "The image changes while Ana works"
+  vdi assign "$POOL" ana
+  ana=$(desktop_of ana)
+  [ -n "$ana" ] || fail "Ana did not get a desktop"
+  other=$(members | grep -vx "$ana")
+  until_ok 300 "Ana's desktop is on" online "$ana" "$(boot_of "$ana")"
+  boot=$(boot_of "$ana")
+  fleet v2
+  until_ok 60 "the free desktop is reserved for its update" held_by "$other" bootc-vdi
+  if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
+  ok "Ben does not get the desktop that updates"
+  until_ok 900 "the free desktop runs the new image" good "$other" v2
+  until_ok 180 "the free desktop is free again" free "$other"
+  is "$ana" "update waits" || fail "Ana's desktop: $(state "$ana")"
+  [ "$(image_of "$ana")" = "$IMAGE:v1" ] || fail "Ana's desktop changed while in use"
+  [ "$(boot_of "$ana")" = "$boot" ] || fail "Ana's desktop restarted while in use"
+  held_by "$ana" ana || fail "Ana lost the desktop"
+  ok "Ana's desktop kept its image and did not restart"
+  vdi assign "$POOL" ben
+  held_by "$other" ben || fail "Ben did not get the free desktop"
+  ok "Ben gets the other desktop now"
+  vdi unassign "$ana"
+  until_ok 900 "Ana's desktop updated after Ana left" good "$ana" v2
+  until_ok 180 "Ana's desktop is free again" free "$ana"
+  vdi unassign "$other"
+  until_ok 180 "Ben's desktop is free again" free "$other"
 
-  say "A new image, while a person uses desktop two"
-  updates "$b" off
-  until_ok 60 "two is out of the fleet" owned "$b" ""
-  boot=$(boot_of "$b")
-  fleet "$reg/desk:v2"
-  until_ok 480 "one runs the new image" runs_image "$a" "$reg/desk:v2"
-  sleep 20
-  runs_image "$b" "$reg/desk:v1" >/dev/null || { summary; fail "two changed while in use"; }
-  [ "$(boot_of "$b")" = "$boot" ] || fail "two restarted while in use"
-  ok "two kept its image and did not restart"
-  updates "$b" on
-  until_ok 480 "two runs the new image after the person left" runs_image "$b" "$reg/desk:v2"
-  [ "$(boot_of "$b")" != "$boot" ] || fail "two did not restart into the new image"
-  summary
-
-  say "A beforeUpdating hook that says no"
-  # The hook refuses for two minutes. Whether the agent asks again after that
-  # decides if a hook can hold an update back for a person.
-  was=$(version_of "$a")
-  fleet "$reg/desk:v2" '[{"path":"/etc/corral-refuse","content":"1"}]'
-  until_ok 100 "one has the refusing hook" newer_than "$a" "$was"
-  was=$(version_of "$a")
-  fleet "$reg/desk:v2" '[{"path":"/etc/corral-refuse","content":"1"},{"path":"/etc/corral-later","content":"1"}]'
-  sleep 200
-  summary
-  if newer_than "$a" "$was"; then
-    fail "the agent tried again after the hook's no: docs/design.md says it does not"
-  fi
-  ok "the agent does not try again after a hook's no, as docs/design.md says"
+  say "A version that fails"
+  fleet v2 /etc/corral-bad
+  until_ok 900 "one desktop says that the version failed" one_failed
+  broken=$(desks status --json | jq -r '.desktops[] | select(.state == "failed").vm')
+  [ "$(wc -w <<<"$broken")" = 1 ] || fail "more than one desktop tried the version"
+  other=$(members | grep -vx "$broken")
+  desks status
+  vdi assign "$POOL" ana
+  held_by "$other" ana || fail "Ana did not get the good desktop"
+  ok "Ana gets the good desktop and not the failed one"
+  until_ok 300 "Ana's desktop is on" online "$other" "$(boot_of "$other")"
+  fleet v2 /etc/corral-good
+  until_ok 900 "the next version repairs the failed desktop" good "$broken" v2
+  is "$other" "update waits" || fail "Ana's desktop: $(state "$other")"
+  offered=$(kubectl -n "$NS" get lease "corral-vdi-$other" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-update-ready}')
+  [ -n "$offered" ] || fail "Corral cannot show Ana that an update waits"
+  ok "Ana's claim says that version $offered waits"
+  desks update-now "$other"
+  until_ok 600 "Ana's desktop updates when Ana says so" good "$other" v2
+  held_by "$other" ana || fail "Ana lost the desktop"
+  desks status
+  desks ui pools | jq -e '.kind == "rows" and .rows[0].state == "ok"' >/dev/null || fail "Corral's widget: $(desks ui pools)"
+  desks ui desktops | jq -e --argjson n "$SIZE" '.kind == "table" and (.rows | length) == $n' >/dev/null || fail "Corral's page: $(desks ui desktops)"
+  ok "the plugin gives Corral its widget and its page"
 }
 
 down() {
@@ -319,6 +375,7 @@ down() {
 case ${1:-} in
   up) up ;;
   image) image ;;
+  pool) pool ;;
   test) test_all ;;
   down) down ;;
   *) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2 ;;

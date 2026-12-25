@@ -1,0 +1,38 @@
+# What the controller may do in Flight Control. Flight Control asks Kubernetes
+# for each call, so this Role is the limit. It belongs in Flight Control's
+# namespace. The controller cannot change a fleet, delete a device, open a
+# console on one, or make a credential.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bootc-vdi
+  namespace: flightctl
+rules:
+  - apiGroups: [flightctl.io]
+    resources: [enrollmentrequests]
+    verbs: [list]
+  - apiGroups: [flightctl.io]
+    resources: [enrollmentrequests/approval]
+    verbs: [update]
+  # Only for labels, but Flight Control has no smaller right: patch also allows a
+  # change to the settings of a device that no fleet owns.
+  - apiGroups: [flightctl.io]
+    resources: [devices]
+    verbs: [list, patch]
+  - apiGroups: [flightctl.io]
+    resources: [fleets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bootc-vdi
+  namespace: flightctl
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bootc-vdi
+subjects:
+  - kind: ServiceAccount
+    name: bootc-vdi
+    namespace: bootc-vdi

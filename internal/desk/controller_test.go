@@ -1,0 +1,563 @@
+package desk
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tuna-os/bootc-vdi/internal/flightctl"
+)
+
+// world is a small Corral, KubeVirt and Flight Control. A device in the fleet
+// that runs takes the fleet's version, and restarts for it.
+type world struct {
+	t       *testing.T
+	now     time.Time
+	vms     []*VM
+	devices []*flightctl.Device
+	asks    []flightctl.Request
+	version string
+	bad     map[string]bool // versions that fail
+	silent  bool            // agents do not ask to join
+	leases  int
+	stopErr error
+	hit     []string // people whose desktop restarted without their word
+}
+
+func newWorld(t *testing.T, n int) (*world, *Controller) {
+	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}}
+	for i := range n {
+		w.vms = append(w.vms, &VM{Name: fmt.Sprintf("office-%d", i+1), UID: fmt.Sprintf("uid-%d", i+1), Pool: "office", Fleet: "office", Stopped: true})
+	}
+	return w, w.controller()
+}
+
+func (w *world) controller() *Controller {
+	return &Controller{
+		Cluster: w, Fleets: w, Namespace: "desks", Parallel: 1, Timeout: 30 * time.Minute,
+		Now: func() time.Time { return w.now }, Log: slog.New(slog.DiscardHandler),
+	}
+}
+
+func (w *world) vm(name string) *VM {
+	for _, v := range w.vms {
+		if v.Name == name {
+			return v
+		}
+	}
+	w.t.Fatalf("no VM %s", name)
+	return nil
+}
+
+func (w *world) device(vm *VM) *flightctl.Device {
+	for _, d := range w.devices {
+		if d.Metadata.Labels[DeviceVMUID] == vm.UID {
+			return d
+		}
+	}
+	return nil
+}
+
+func (w *world) VMs(context.Context) ([]VM, error) {
+	var out []VM
+	for _, v := range w.vms {
+		c := *v
+		if v.Lease != nil {
+			l := *v.Lease
+			c.Lease = &l
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+func (w *world) Start(_ context.Context, name string) error {
+	v := w.vm(name)
+	v.Stopped, v.Ready, v.BoardUUID = false, true, "BOARD-"+v.UID
+	return nil
+}
+func (w *world) Stop(_ context.Context, name string) error {
+	if w.stopErr != nil {
+		return w.stopErr
+	}
+	v := w.vm(name)
+	v.Stopped, v.Ready, v.BoardUUID = true, false, ""
+	return nil
+}
+func (w *world) Acquire(_ context.Context, vm VM) (bool, error) { return w.lease(vm.Name, Holder), nil }
+func (w *world) lease(name, holder string) bool {
+	v := w.vm(name)
+	if v.Lease != nil {
+		return false
+	}
+	w.leases++
+	v.Lease = &Lease{Holder: holder, Since: w.now, Version: fmt.Sprint(w.leases)}
+	return true
+}
+func (w *world) Renew(_ context.Context, vm VM) error {
+	w.vm(vm.Name).Lease.Since = w.now
+	return nil
+}
+func (w *world) Offer(_ context.Context, vm VM, version string) error {
+	l := w.vm(vm.Name).Lease
+	if l.Version != vm.Lease.Version || l.Holder == Holder {
+		return errors.New("an offer to nobody")
+	}
+	if l.Ready = version; version == "" {
+		l.Now = ""
+	}
+	return nil
+}
+func (w *world) Release(_ context.Context, vm VM) error {
+	v := w.vm(vm.Name)
+	if v.Lease == nil || v.Lease.Version != vm.Lease.Version {
+		return errors.New("another Lease")
+	}
+	v.Lease = nil
+	return nil
+}
+func (w *world) Devices(_ context.Context, selector string) ([]flightctl.Device, error) {
+	if selector != DeviceSpace+"=desks" {
+		w.t.Errorf("selector %q", selector)
+	}
+	var out []flightctl.Device
+	for _, d := range w.devices {
+		out = append(out, *d)
+	}
+	return out, nil
+}
+func (w *world) Requests(context.Context) ([]flightctl.Request, error) {
+	return slices.Clone(w.asks), nil
+}
+func (w *world) FleetVersion(context.Context, string) (string, error) { return w.version, nil }
+func (w *world) Approve(_ context.Context, name string, labels map[string]string) error {
+	d := &flightctl.Device{}
+	d.Metadata.Name, d.Metadata.Labels, d.Metadata.Annotations = name, labels, map[string]string{}
+	w.devices = append(w.devices, d)
+	keep := w.asks[:0]
+	for _, r := range w.asks {
+		if r.Metadata.Name != name {
+			keep = append(keep, r)
+		}
+	}
+	w.asks = keep
+	return nil
+}
+func (w *world) SetLabels(_ context.Context, name string, labels map[string]string) error {
+	for _, d := range w.devices {
+		if d.Metadata.Name == name {
+			for k, v := range labels {
+				d.Metadata.Labels[k] = v
+			}
+		}
+	}
+	return nil
+}
+
+func (w *world) ask(name, uuid string) {
+	r := flightctl.Request{}
+	r.Metadata.Name = name
+	r.Spec.DeviceStatus.SystemInfo = map[string]any{"productUuid": strings.ToLower(uuid)}
+	w.asks = append(w.asks, r)
+}
+
+// live is what the agents and Flight Control do between two rounds.
+func (w *world) live() {
+	w.now = w.now.Add(time.Minute)
+	for _, v := range w.vms {
+		d := w.device(v)
+		if d == nil {
+			if v.Ready && !w.silent && !w.asked(v) {
+				w.ask("dev-"+v.UID, v.BoardUUID)
+			}
+			continue
+		}
+		a := d.Metadata.Annotations
+		d.Metadata.Owner = ""
+		if d.Metadata.Labels[DeviceUpdates] == "on" {
+			d.Metadata.Owner = "Fleet/office"
+			if a["fleet-controller/templateVersion"] != w.version {
+				a["fleet-controller/templateVersion"], a["fleet-controller/renderedTemplateVersion"] = w.version, w.version
+				a["device-controller/renderedVersion"] = w.version
+				d.Status.Updated.Status = "OutOfDate"
+				continue
+			}
+		}
+		// A device installs what it was given, also after it left the fleet.
+		given := a["fleet-controller/templateVersion"]
+		if !v.Ready || given == "" || d.Status.Config.RenderedVersion == given {
+			continue
+		}
+		if v.taken() && !v.said(given) {
+			w.hit = append(w.hit, fmt.Sprintf("%s of %s: given %s, fleet %s, lease %+v, failed %q, on %s", v.Name, v.Lease.Holder, given, w.version, *v.Lease, d.Metadata.Labels[DeviceFailed], d.Metadata.Labels[DeviceUpdates]))
+		}
+		d.Status.Conditions = nil
+		if w.bad[given] {
+			d.Status.Conditions = append(d.Status.Conditions, cond("no such image"))
+			continue
+		}
+		d.Status.Config.RenderedVersion, d.Status.Updated.Status, d.Status.OS.Image = given, "UpToDate", "desk:"+given
+	}
+}
+
+func cond(message string) (c struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}) {
+	c.Type, c.Status, c.Reason, c.Message = "Updating", "False", "Error", message
+	return c
+}
+
+func (w *world) asked(v *VM) bool {
+	for _, r := range w.asks {
+		if sameUUID(r.BoardUUID(), v.BoardUUID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *world) rounds(c *Controller, n int) []State {
+	w.t.Helper()
+	var states []State
+	for range n {
+		var err error
+		if states, err = c.Round(context.Background()); err != nil {
+			w.t.Fatal(err)
+		}
+		w.live()
+	}
+	if len(w.hit) > 0 {
+		w.t.Fatalf("restarted under a person: %v", w.hit)
+	}
+	return states
+}
+
+func (w *world) image(name string) string {
+	if d := w.device(w.vm(name)); d != nil {
+		return d.Status.OS.Image
+	}
+	return ""
+}
+
+func TestFreeDesktopsJoinAndUpdate(t *testing.T) {
+	w, c := newWorld(t, 3)
+	for range 60 {
+		w.rounds(c, 1)
+		held := 0
+		for _, v := range w.vms {
+			if v.ours() {
+				held++
+			}
+		}
+		if held > 1 {
+			t.Fatalf("%d desktops at once, the limit is 1", held)
+		}
+	}
+	for _, v := range w.vms {
+		if w.image(v.Name) != "desk:v1" || v.Lease != nil || !v.Stopped {
+			t.Fatalf("%s did not join and stop: %+v", v.Name, v)
+		}
+		if d := w.device(v); d.Metadata.Labels[DeviceVM] != v.Name || d.Metadata.Labels[DeviceUpdates] != "off" {
+			t.Fatalf("labels %v", d.Metadata.Labels)
+		}
+	}
+	w.version = "v2"
+	for _, s := range w.rounds(c, 60) {
+		if s.State != "up to date" || s.Image != "desk:v2" {
+			t.Fatalf("%+v", s)
+		}
+	}
+}
+
+func TestUsedDesktopWaits(t *testing.T) {
+	w, c := newWorld(t, 2)
+	w.rounds(c, 40)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.version = "v2"
+	w.rounds(c, 40)
+	if w.image("office-1") != "desk:v1" || w.image("office-2") != "desk:v2" {
+		t.Fatalf("images %s %s", w.image("office-1"), w.image("office-2"))
+	}
+	// Ana leaves: Corral stops the desktop and ends the claim.
+	_ = w.Stop(t.Context(), "office-1")
+	w.vm("office-1").Lease = nil
+	w.rounds(c, 40)
+	if w.image("office-1") != "desk:v2" {
+		t.Fatal("it did not update after Ana left")
+	}
+}
+
+func TestPersonCanSayNow(t *testing.T) {
+	w, c := newWorld(t, 1)
+	w.rounds(c, 40)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.version = "v2"
+	w.vm("office-1").Lease.Now = "v1" // the word for an older version does not count
+	w.rounds(c, 10)
+	if w.image("office-1") != "desk:v1" {
+		t.Fatal("it updated for an old word")
+	}
+	w.vm("office-1").Lease.Now = "v2"
+	w.rounds(c, 10)
+	if w.image("office-1") != "desk:v2" || w.vm("office-1").Lease.Holder != "ana" {
+		t.Fatal("it did not update, or Ana lost the desktop")
+	}
+}
+
+func TestPersonLeavesDuringUpdateNow(t *testing.T) {
+	w, c := newWorld(t, 1)
+	w.rounds(c, 40)
+	w.lease("office-1", "ana")
+	w.version = "v2"
+	w.vm("office-1").Lease.Now = "v2"
+	w.rounds(c, 1)
+	w.vm("office-1").Lease = nil
+	w.rounds(c, 1)
+	if w.lease("office-1", "ben") {
+		t.Fatal("Ben got a desktop that is about to restart")
+	}
+	w.rounds(c, 20)
+	if w.image("office-1") != "desk:v2" || w.vm("office-1").Lease != nil {
+		t.Fatal("it did not finish")
+	}
+}
+
+func TestBadVersionStopsAtOneDesktop(t *testing.T) {
+	w, c := newWorld(t, 3)
+	w.rounds(c, 60)
+	w.version, w.bad["v2"] = "v2", true
+	w.rounds(c, 60)
+	tried := 0
+	for _, v := range w.vms {
+		if w.device(v).TemplateVersion() == "v2" {
+			tried++
+			if !v.ours() || !v.Stopped {
+				t.Fatalf("a person can get the broken %s", v.Name)
+			}
+		} else if v.Lease != nil {
+			t.Fatalf("%s is good and must stay free", v.Name)
+		}
+	}
+	if tried != 1 {
+		t.Fatalf("%d desktops tried a bad version", tried)
+	}
+	w.version = "v3"
+	for _, s := range w.rounds(c, 90) {
+		if s.Image != "desk:v3" || s.State != "up to date" {
+			t.Fatalf("the next version did not repair it: %+v", s)
+		}
+	}
+}
+
+func TestDesktopThatNeverFinishes(t *testing.T) {
+	w, c := newWorld(t, 1)
+	w.rounds(c, 40)
+	w.version = "v2"
+	w.rounds(c, 3)
+	// The agent stops talking.
+	w.vm("office-1").Ready = false
+	for range 40 {
+		if _, err := c.Round(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		w.now = w.now.Add(time.Minute)
+		w.vm("office-1").Ready = false
+	}
+	if got := w.device(w.vm("office-1")).Metadata.Labels[DeviceFailed]; got != "v2" {
+		t.Fatalf("failed version %q", got)
+	}
+}
+
+func TestImageWithoutAgentGivesDesktopBack(t *testing.T) {
+	w, c := newWorld(t, 2)
+	w.silent = true
+	w.rounds(c, 80)
+	for _, v := range w.vms {
+		if v.Lease != nil || !v.Stopped {
+			t.Fatalf("%s is still reserved", v.Name)
+		}
+	}
+}
+
+func TestOnlyTheRightMachineIsLetIn(t *testing.T) {
+	ctx := context.Background()
+	prepare := func(t *testing.T) (*world, *Controller) {
+		w, c := newWorld(t, 2)
+		w.silent = true
+		w.lease("office-1", Holder)
+		_ = w.Start(ctx, "office-1")
+		return w, c
+	}
+	t.Run("another machine", func(t *testing.T) {
+		w, c := prepare(t)
+		w.ask("stranger", "11111111-2222-3333-4444-555555555555")
+		w.ask("no uuid", "")
+		w.rounds(c, 5)
+		if len(w.devices) != 0 {
+			t.Fatal("let a stranger in")
+		}
+	})
+	t.Run("two that say they are the same VM", func(t *testing.T) {
+		w, c := prepare(t)
+		w.ask("a", "BOARD-uid-1")
+		w.ask("b", "BOARD-uid-1")
+		if s := w.rounds(c, 5); len(w.devices) != 0 || s[0].State != "problem" {
+			t.Fatalf("%+v", s)
+		}
+	})
+	t.Run("two VMs with one board", func(t *testing.T) {
+		w, c := prepare(t)
+		_ = w.Start(ctx, "office-2")
+		w.vm("office-2").BoardUUID = "BOARD-uid-1"
+		w.ask("a", "BOARD-uid-1")
+		if s := w.rounds(c, 5); len(w.devices) != 0 || s[0].State != "problem" {
+			t.Fatalf("%+v", s)
+		}
+	})
+	t.Run("a VM that has joined", func(t *testing.T) {
+		w, c := prepare(t)
+		w.ask("a", "BOARD-uid-1")
+		w.rounds(c, 1)
+		w.ask("b", "BOARD-uid-1")
+		w.rounds(c, 1)
+		if len(w.devices) != 1 || w.devices[0].Metadata.Name != "a" {
+			t.Fatal("let a second device in for one VM")
+		}
+	})
+}
+
+func TestStopErrorKeepsDesktopReserved(t *testing.T) {
+	w, c := newWorld(t, 1)
+	w.stopErr = errors.New("no")
+	for range 20 {
+		_, _ = c.Round(t.Context())
+		w.live()
+	}
+	if !w.vm("office-1").ours() {
+		t.Fatal("given away although it still runs")
+	}
+}
+
+func TestPersonSeesTheUpdateThatWaits(t *testing.T) {
+	w, c := newWorld(t, 1)
+	w.rounds(c, 40)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.rounds(c, 1)
+	l := w.vm("office-1").Lease
+	if l.Ready != "" {
+		t.Fatalf("offered %q, but Ana has it", l.Ready)
+	}
+	w.version = "v2"
+	w.rounds(c, 1)
+	if l.Ready != "v2" {
+		t.Fatalf("offered %q", l.Ready)
+	}
+	l.Now = l.Ready
+	w.rounds(c, 10)
+	if l.Ready != "" || l.Now != "" {
+		t.Fatalf("still offers %q after the update", l.Ready)
+	}
+}
+
+// People come and go, versions change and the controller restarts, all at
+// random. Nobody's desktop may restart, and at the end all are up to date.
+func TestRandomDays(t *testing.T) {
+	for seed := range uint64(300) {
+		r := rand.New(rand.NewPCG(seed, 1))
+		w, c := newWorld(t, 4)
+		c.Parallel = 2
+		next := 1
+		for range 200 {
+			v := w.vms[r.IntN(len(w.vms))]
+			switch r.IntN(12) {
+			case 0, 1:
+				if w.lease(v.Name, "person") {
+					_ = w.Start(t.Context(), v.Name)
+				}
+			case 2, 3:
+				if v.taken() {
+					_ = w.Stop(t.Context(), v.Name)
+					v.Lease = nil
+				}
+			case 4:
+				if r.IntN(4) == 0 {
+					next++
+					w.version = fmt.Sprintf("v%d", next)
+					w.bad[w.version] = r.IntN(3) == 0
+				}
+			case 5:
+				c = w.controller()
+				c.Parallel = 2
+			case 6:
+				if v.taken() {
+					v.Lease.Now = v.Lease.Ready
+				}
+			}
+			w.rounds(c, 1)
+		}
+		w.version = "last"
+		for _, v := range w.vms {
+			if v.taken() {
+				_ = w.Stop(t.Context(), v.Name)
+				v.Lease = nil
+			}
+		}
+		for _, s := range w.rounds(c, 200) {
+			if s.State != "up to date" || s.Image != "desk:last" {
+				t.Fatalf("seed %d: %+v", seed, s)
+			}
+		}
+	}
+}
+
+func TestFreeDesktopWithBadVersionIsReserved(t *testing.T) {
+	w, c := newWorld(t, 1)
+	w.rounds(c, 40)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.version, w.bad["v2"] = "v2", true
+	w.vm("office-1").Lease.Now = "v2"
+	w.rounds(c, 10)
+	_ = w.Stop(t.Context(), "office-1")
+	w.vm("office-1").Lease = nil
+	w.rounds(c, 1)
+	if w.lease("office-1", "ben") {
+		t.Fatal("Ben got the broken desktop")
+	}
+}
+
+func TestDesktopIsNotGivenBackTooEarly(t *testing.T) {
+	ready := func(t *testing.T) (*world, *Controller, *flightctl.Device) {
+		w, c := newWorld(t, 1)
+		w.rounds(c, 40)
+		w.lease("office-1", Holder)
+		_ = w.Start(t.Context(), "office-1")
+		return w, c, w.devices[0]
+	}
+	t.Run("still in the fleet", func(t *testing.T) {
+		w, c, d := ready(t)
+		d.Metadata.Owner = "Fleet/office"
+		if _, err := c.Round(t.Context()); err != nil || w.vm("office-1").Stopped {
+			t.Fatal("the fleet can still send it a version")
+		}
+	})
+	t.Run("given a version it does not run", func(t *testing.T) {
+		w, c, d := ready(t)
+		w.version = "v2"
+		d.Metadata.Annotations["fleet-controller/templateVersion"] = "v2"
+		if _, err := c.Round(t.Context()); err != nil || w.vm("office-1").Stopped || d.Metadata.Labels[DeviceUpdates] != "on" {
+			t.Fatal("it restarts for v2 under the next person")
+		}
+	})
+}
