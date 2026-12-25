@@ -5,6 +5,8 @@
 //   node person.js URL WHO full POOL     # the pool has no desktop for this person
 //   node person.js URL WHO asked VM      # the page says that an update waits
 //   node person.js URL WHO update VM     # say yes to the update
+//   node person.js URL WHO look VM       # open the screen, and close the browser
+//   node person.js URL WHO start VM      # start the desktop again
 //   node person.js URL WHO leave VM      # give the desktop back
 //
 // It fails, and leaves a picture in $SHOTS, when the page does not let them.
@@ -39,6 +41,16 @@ const actions = {
     await sure(page, desktop.getByRole('button', { name: 'Update' }), 'Restart and update');
     await says(page, 'updates and restarts');
   },
+  async look(page, pool, desktop) {
+    const screen = page.waitForEvent('websocket', (ws) => /\/api\/(vnc|rdp)\//.test(ws.url()));
+    await desktop.getByRole('button', { name: 'Connect' }).click();
+    await (await screen).waitForEvent('framereceived');
+    await page.waitForTimeout(3000);
+  },
+  async start(page, pool, desktop) {
+    await desktop.getByRole('button', { name: 'Start' }).click();
+    await desktop.getByRole('button', { name: 'Connect' }).waitFor({ timeout: 120_000 });
+  },
   async leave(page, pool, desktop) {
     await sure(page, desktop.getByRole('button', { name: 'Release' }), 'Release');
     await says(page, 'Releasing');
@@ -46,7 +58,7 @@ const actions = {
 };
 
 async function main() {
-  if (!what || !Object.hasOwn(actions, action)) throw new Error('usage: person.js URL WHO get|full|asked|update|leave NAME');
+  if (!what || !Object.hasOwn(actions, action)) throw new Error('usage: person.js URL WHO get|full|asked|update|look|start|leave NAME');
   const browser = await chromium.launch();
   try {
     // What the proxy in front of Corral sends for a person who signed in.

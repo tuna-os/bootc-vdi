@@ -147,5 +147,7 @@ func (c *Cluster) UpdateNow(ctx context.Context, vm string) (string, error) {
 	if version == "" {
 		return "", fmt.Errorf("no update waits for %s", vm)
 	}
-	return version, c.mark(ctx, vm, l.GetResourceVersion(), map[string]any{desk.AnnoUpdateNow: version})
+	lease := &desk.Lease{Version: l.GetResourceVersion()}
+	_, err = c.mark(ctx, desk.VM{Name: vm, Lease: lease}, map[string]any{desk.AnnoUpdateNow: version})
+	return version, err
 }

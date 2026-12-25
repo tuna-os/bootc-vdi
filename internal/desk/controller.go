@@ -31,6 +31,14 @@ type Controller struct {
 // after it was given a new one.
 const staleError = 3 * time.Minute
 
+// A desktop that is borrowed from its person stays so for Timeout and spareTime at
+// most. Then Corral stops it and the person can have it, also if we are gone.
+const spareTime = 15 * time.Minute
+
+// lookAgain is how long a desktop is marked before we start it. Corral reads the
+// Lease a moment before it starts a desktop, so a person can be faster than the mark.
+const lookAgain = 30 * time.Second
+
 // view is one desktop with all that is known about it in this round.
 type view struct {
 	VM
@@ -38,6 +46,7 @@ type view struct {
 	request *flightctl.Request
 	version string    // what the fleet wants
 	ends    time.Time // of the pool's credential
+	first   string    // a free desktop that has to run the version before a person's does
 	problem string
 }
 
@@ -56,6 +65,8 @@ func (v view) busy() bool {
 	switch {
 	case v.problem != "":
 		return false
+	case v.borrowed():
+		return true
 	case v.on():
 		return true
 	case v.taken():
@@ -100,6 +111,7 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 		c.last, c.joinWait, c.began = map[string]string{}, map[string]time.Time{}, map[string]time.Time{}
 	}
 	busy, broken := map[string]int{}, map[string]string{}
+	first := firstOnes(views)
 	for _, v := range views {
 		if v.failed() {
 			broken[v.Pool] = v.Name
@@ -110,6 +122,7 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 	var errs []error
 	states := make([]State, 0, len(views))
 	for _, v := range views {
+		v.first = first[v.Pool]
 		state, detail, err := c.step(ctx, v, busy, broken)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", v.Name, err))
@@ -126,6 +139,25 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 	}
 	report.Desktops = states
 	return report, errors.Join(errs...)
+}
+
+// firstOnes has a free desktop for each pool where none runs the fleet's version
+// yet. A version that fails must not fail on a person's own desktop first.
+func firstOnes(views []view) map[string]string {
+	first, good := map[string]string{}, map[string]bool{}
+	for _, v := range views {
+		switch {
+		case v.device == nil || v.problem != "":
+		case v.device.TemplateVersion() == v.version && v.device.Runs(v.version):
+			good[v.Pool] = true
+		case !v.persons() && v.Assigned == "":
+			first[v.Pool] = v.Name
+		}
+	}
+	for pool := range good {
+		delete(first, pool)
+	}
+	return first
 }
 
 func (c *Controller) observe(ctx context.Context) ([]view, *Report, error) {
@@ -204,7 +236,9 @@ func (c *Controller) step(ctx context.Context, v view, busy map[string]int, brok
 	switch {
 	case v.problem != "":
 		return "problem", v.problem, nil
-	case v.ours() && v.Assigned != "":
+	case v.borrowed() && !v.Lease.Began:
+		return c.begin(ctx, v)
+	case v.ours() && !v.borrowed() && v.Assigned != "":
 		// Corral assigned it by hand in the moment when we took it.
 		if v.on() {
 			break // too late: finish first
@@ -236,7 +270,40 @@ func (c *Controller) take(ctx context.Context, v view, busy map[string]int, stat
 	return "reserved", "", nil
 }
 
+// borrow takes the desktop of a person whose session is over, without ending
+// their claim, or says why not.
+func (c *Controller) borrow(ctx context.Context, v view, busy map[string]int) (string, string, error) {
+	const state = "update waits"
+	switch {
+	case v.first != "":
+		return state, "for " + v.first + " to try the version", nil
+	case busy[v.Pool] >= max(c.Parallel, 1):
+		return state, "for its turn", nil
+	}
+	got, err := c.Cluster.Borrow(ctx, v.VM, c.Now().Add(c.Timeout+spareTime))
+	if err != nil || !got {
+		return state, "a person has this desktop", err
+	}
+	busy[v.Pool]++
+	return "borrowed", "while its person is away", nil
+}
+
+// begin looks again after borrow. Whoever started the desktop in the meantime
+// has it.
+func (c *Controller) begin(ctx context.Context, v view) (string, string, error) {
+	switch marked := v.Lease.Mark.Until.Add(-c.Timeout - spareTime); {
+	case !v.Stopped || c.Drain && !v.on():
+		return "update waits", "a person has this desktop", c.Cluster.Return(ctx, v.VM)
+	case c.Now().Sub(marked) < lookAgain:
+		return "borrowed", "while its person is away", nil
+	}
+	return "borrowed", "to update", c.Cluster.Begin(ctx, v.VM)
+}
+
 func (c *Controller) timedOut(v view) bool {
+	if v.borrowed() {
+		return !c.Now().Before(v.Lease.Mark.Until.Add(-spareTime))
+	}
 	return v.ours() && c.Now().Sub(v.Lease.Since) > c.Timeout
 }
 
@@ -286,6 +353,11 @@ func (c *Controller) finish(ctx context.Context, v view) (string, string, error)
 		}
 		return "updating", "reserved", nil
 	}
+	if v.away() {
+		// The person who said "update now" has left, and keeps the desktop.
+		_, err := c.Cluster.Borrow(ctx, v.VM, c.Now().Add(c.Timeout+spareTime))
+		return "updating", "borrowed", err
+	}
 	name, key := v.device.Metadata.Name, v.UID+" "+v.version
 	if v.taken() && !v.said(v.version) && v.device.TemplateVersion() != v.version {
 		// The fleet changed after the person said yes to an older version.
@@ -321,7 +393,12 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 	switch {
 	case v.failed():
 		// Its agent tries the same version again at the next start, so a
-		// person must not get it. It stays reserved until the fleet changes.
+		// person must not get it. It stays reserved until the fleet changes. But a
+		// person's own desktop goes back to them, with their files. It restarts once
+		// more after their next start, then. firstOnes makes this rare.
+		if v.borrowed() {
+			return c.giveBack(ctx, v, "failed")
+		}
 		if !v.ours() && !v.taken() {
 			_, err := c.Cluster.Acquire(ctx, v.VM)
 			return "failed", "reserved", err
@@ -353,6 +430,8 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		return "update waits", "the controller is being removed", nil
 	case c.Drain && v.ours() && !v.device.Pending() && v.device.Metadata.Owner == "":
 		return c.giveBack(ctx, v, "update waits") // its update has not begun
+	case v.away() && broken[v.Pool] == "":
+		return c.borrow(ctx, v, busy)
 	case v.taken():
 		if v.said(v.version) {
 			return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
@@ -388,6 +467,9 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 func (c *Controller) giveBack(ctx context.Context, v view, state string) (string, string, error) {
 	if !v.Stopped {
 		return state, "stopping", c.Cluster.Stop(ctx, v.Name)
+	}
+	if v.borrowed() {
+		return state, "", c.Cluster.Return(ctx, v.VM)
 	}
 	return state, "", c.Cluster.Release(ctx, v.VM)
 }

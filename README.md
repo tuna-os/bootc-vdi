@@ -85,7 +85,12 @@ What happens to a desktop:
 
 - **Nobody has it:** the controller reserves it, updates it and gives it back. Two
   of a pool at a time (`--parallel`). Nobody can get it in that time.
-- **A person has it:** it stays as it is, and updates after the person leaves.
+- **A person uses it:** it stays as it is.
+- **A person has it and is away:** Corral has stopped it at the end of their session and
+  keeps it for them. The controller starts it, updates it and stops it again. Corral
+  refuses a start in that time, normally some minutes. The person keeps the desktop
+  and its files. This needs a Corral with the
+  [broker](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#sessions-and-reclaim).
 - **The update fails:** Flight Control's agent goes back to the old version. That
   desktop stays reserved, no other desktop of the pool starts that version, and
   the next change of the fleet repairs it.

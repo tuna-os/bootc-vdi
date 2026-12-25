@@ -129,13 +129,24 @@ writer wins:
   label off, stops the VM and gives the claim back. Corral gives people the other
   desktops in that time. Corral needed no change for this.
 - **A desktop in use:** the person has the claim, so the controller cannot take
-  it. It takes it after the person leaves. `corral bootc-vdi update-now` is for a
+  it. It takes it after the person gives it back. `corral bootc-vdi update-now` is for a
   person who does not want to wait. The controller writes the version that waits
   on the person's claim, Corral shows a button, and the yes goes on the claim
   too. So it ends when the person leaves, and counts for that version only. The
   contract is in
   [Corral's documentation](https://github.com/tuna-os/corral/blob/main/docs/vdi.md),
   and another update system can use it.
+- **A desktop whose person is away:** at the end of a session, Corral stops a desktop
+  and leaves the claim to its person. If it waited until they give it back, most
+  desktops would never update. So the controller borrows it: it writes the mark on
+  the claim that Corral uses for its own stops (`corral.dev/vdi-release`). While
+  that is there, Corral does not start the desktop or give it to anybody. After 30
+  seconds the controller looks again. If the person was faster, it takes the mark
+  away. Else it updates the desktop, stops it and takes the mark away. The mark has
+  an end, so when the controller dies, Corral stops the desktop and the person can have
+  it. A free desktop of the pool tries each version first. In a pool without a free
+  one, a version that fails does so on one person's desktop. It keeps its old image,
+  and restarts once after their next start.
 - **A version that fails:** the desktop keeps the claim, and no other desktop of
   the pool starts that version. A new version of the fleet repairs it.
 

@@ -33,6 +33,18 @@ const (
 	AnnoUpdateReady = "corral.dev/vdi-update-ready"
 	AnnoUpdateNow   = "corral.dev/vdi-update-now"
 
+	// AnnoStoppedAt is on the Lease of a person whose session is over: Corral has
+	// stopped the desktop and keeps it for them.
+	AnnoStoppedAt = "corral.dev/vdi-stopped-at"
+
+	// AnnoMark is "<time> <who> <action>" on the Lease of a person. Until that time,
+	// Corral does not start the desktop or give it back, and who has it to
+	// themselves. After it, Corral does the action: "stop" is what it did last.
+	AnnoMark = "corral.dev/vdi-release"
+	markStop = "stop"
+	// AnnoBorrowed is our own, beside our mark: from here on the desktop runs for us.
+	AnnoBorrowed = "bootc-vdi.corral.dev/borrowed"
+
 	// LabelFleet is on a VM that should be in Flight Control.
 	LabelFleet = "bootc-vdi.corral.dev/fleet"
 
@@ -56,6 +68,31 @@ type Lease struct {
 	Version string
 	Ready   string // AnnoUpdateReady
 	Now     string // AnnoUpdateNow
+	Over    bool   // AnnoStoppedAt: the person's session is over
+	Mark    Mark   // AnnoMark
+	Began   bool   // AnnoBorrowed
+}
+
+// Mark is who has a person's desktop to themselves, and until when.
+type Mark struct {
+	By    string
+	Until time.Time
+}
+
+// ParseMark reads AnnoMark.
+func ParseMark(s string) Mark {
+	until, rest, _ := strings.Cut(s, " ")
+	by, _, _ := strings.Cut(rest, " ")
+	at, err := time.Parse(time.RFC3339Nano, until)
+	if err != nil {
+		return Mark{By: s} // Corral does the same: it is somebody's
+	}
+	return Mark{By: by, Until: at}
+}
+
+// StopMark is what AnnoMark says while we have a desktop until then.
+func StopMark(until time.Time) string {
+	return until.UTC().Format(time.RFC3339Nano) + " " + Holder + " " + markStop
 }
 
 // VM is one member of a pool.
@@ -69,10 +106,20 @@ type VM struct {
 	CredentialEnds         time.Time // zero: not known
 }
 
-func (v VM) ours() bool { return v.Lease != nil && v.Lease.Holder == Holder }
-func (v VM) taken() bool {
-	return v.Assigned != "" || v.Lease != nil && v.Lease.Holder != "" && v.Lease.Holder != Holder
+// ours means that nobody else starts, stops or gets the desktop: it is reserved, or
+// borrowed from the person who has it.
+func (v VM) ours() bool     { return v.Lease != nil && v.Lease.Holder == Holder || v.borrowed() }
+func (v VM) borrowed() bool { return v.persons() && v.Lease.Mark.By == Holder }
+func (v VM) taken() bool    { return !v.borrowed() && (v.Assigned != "" || v.persons()) }
+
+// persons means that a person has the Lease.
+func (v VM) persons() bool {
+	return v.Lease != nil && v.Lease.Holder != "" && v.Lease.Holder != Holder
 }
+
+// away means that a person has the desktop and does not use it: Corral ended their
+// session, and it is off since.
+func (v VM) away() bool { return v.persons() && v.Lease.Over && v.Lease.Mark.By == "" && v.Stopped }
 
 // said reports a person's yes to version.
 func (v VM) said(version string) bool {
@@ -91,6 +138,13 @@ type Cluster interface {
 	Acquire(ctx context.Context, vm VM) (bool, error)
 	// Renew starts the time of our own Lease again.
 	Renew(ctx context.Context, vm VM) error
+	// Borrow marks the Lease of the person who has the VM until then. It is false
+	// when somebody changed the Lease.
+	Borrow(ctx context.Context, vm VM, until time.Time) (bool, error)
+	// Begin says on that Lease that the desktop runs for us from here on.
+	Begin(ctx context.Context, vm VM) error
+	// Return takes the mark away, and the person can start the desktop again.
+	Return(ctx context.Context, vm VM) error
 	// Offer tells the person who has the VM that version waits for them. Empty
 	// takes the offer back.
 	Offer(ctx context.Context, vm VM, version string) error

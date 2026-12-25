@@ -234,6 +234,14 @@ device() { flightctl get devices -l "corral.dev/vm=$1" -o json | jq -e '.items[0
 boot_of() { device "$1" | jq -r .status.systemInfo.bootID; }
 # online VM OLDBOOT: the desktop has started since, and its agent has said so.
 online() { [ -n "$2" ] && [ "$(boot_of "$1")" != "$2" ]; }
+off() { [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Stopped ]; }
+mark_of() { kubectl -n "$NS" get lease "corral-vdi-$1" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-release}'; }
+borrowed() { grep -q " bootc-vdi " <<<"$(mark_of "$1")"; }
+theirs() { [ -z "$(mark_of "$1")" ] && off "$1"; }
+# start_code WHO VM: how Corral answers when a person starts the desktop now.
+start_code() {
+  curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Tailscale-User-Login: $1" "http://$DASHBOARD/api/vdi/desktops/vm/$NS/$2/start"
+}
 members() { kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o name | cut -d/ -f2; }
 one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'; }
 
@@ -244,14 +252,14 @@ dashboard() {
     npm install --silent --no-fund --no-audit --prefix "$node" "playwright@$PLAYWRIGHT_VERSION"
   "$node/node_modules/.bin/playwright" install --with-deps chromium
   mkdir -p "$WORK/shots"
-  # Nobody opens a console here, so no desktop may go back for that reason.
-  CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_VDI_DISCONNECT_GRACE=0 CORRAL_ADMINS=admin \
+  # A session ends soon after its last screen closes, and never without one.
+  CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_VDI_DISCONNECT_GRACE=5s CORRAL_ADMINS=admin \
     corral web --addr "$DASHBOARD" >"$WORK/dashboard.log" 2>&1 &
   # shellcheck disable=SC2064 # this process, and not a later one
   trap "kill $! 2>/dev/null || true" EXIT
   until_ok 60 "the dashboard answers" curl -fsS -o /dev/null "http://$DASHBOARD/api/capabilities"
 }
-# person WHO get|full|asked|update|leave NAME: see person.js.
+# person WHO get|full|asked|update|look|start|leave NAME: see person.js.
 person() { NODE_PATH=$WORK/node/node_modules SHOTS=$WORK/shots node "$ROOT/scripts/person.js" "http://$DASHBOARD" "$@"; }
 
 controller() {
@@ -401,8 +409,24 @@ test_all() {
   desks ui desktops | jq -e --argjson n "$SIZE" '.kind == "table" and (.rows | length) == $n' >/dev/null || fail "Corral's page: $(desks ui desktops)"
   ok "the plugin gives Corral its widget and its page"
 
-  say "A desktop is deleted"
+  say "The image changes while Ana is away"
   until_ok 180 "the repaired desktop is free" free "$broken"
+  person ana look "$other"
+  until_ok 180 "Ana's desktop goes off after Ana closed the browser" off "$other"
+  held_by "$other" ana || fail "Ana lost the desktop at the end of the session"
+  fleet v2 /etc/corral-away
+  until_ok 1200 "the controller borrows Ana's desktop" borrowed "$other"
+  good "$broken" v2 || fail "Ana's desktop did not wait for the free one: $(state "$broken")"
+  [ "$(start_code ana "$other")" = 409 ] || fail "Ana can start a desktop that updates"
+  until_ok 900 "Ana's desktop updated while Ana was away" good "$other" v2
+  until_ok 180 "it is off, and Ana can have it again" theirs "$other"
+  held_by "$other" ana || fail "Ana lost the desktop"
+  boot=$(boot_of "$other")
+  person ana start "$other"
+  until_ok 300 "Ana starts it again" online "$other" "$boot"
+  good "$other" v2 || fail "Ana's desktop: $(state "$other")"
+
+  say "A desktop is deleted"
   local gone kept
   gone=$(device "$broken" | jq -r .metadata.name)
   kept=$(device "$other" | jq -r .metadata.name)

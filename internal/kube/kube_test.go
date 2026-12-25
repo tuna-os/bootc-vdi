@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
@@ -135,6 +136,42 @@ func TestLease(t *testing.T) {
 	}
 	if err := c.Release(t.Context(), desk.VM{Name: "office-2", Lease: &desk.Lease{Holder: desk.Holder}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Corral reads the mark (pkg/vdi/release.go there), so its text is a contract.
+func TestBorrow(t *testing.T) {
+	c := cluster(t)
+	one := func() desk.VM {
+		t.Helper()
+		got, err := c.VMs(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got[0]
+	}
+	until := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	if ok, err := c.Borrow(t.Context(), one(), until); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+	l, err := c.dyn.Resource(leases).Namespace("desks").Get(t.Context(), "corral-vdi-office-1", metav1.GetOptions{})
+	if err != nil || l.GetAnnotations()["corral.dev/vdi-release"] != "2026-01-01T01:00:00Z bootc-vdi stop" || text(l, "spec", "holderIdentity") != "ben" {
+		t.Fatalf("%v %v", l, err)
+	}
+	if got := one().Lease; got.Mark != (desk.Mark{By: desk.Holder, Until: until}) || got.Began {
+		t.Fatalf("%+v", got)
+	}
+	if err := c.Begin(t.Context(), one()); err != nil || !one().Lease.Began {
+		t.Fatalf("%+v %v", one().Lease, err)
+	}
+	if err := c.Return(t.Context(), one()); err != nil || one().Lease.Began || one().Lease.Mark.By != "" {
+		t.Fatalf("%+v %v", one().Lease, err)
+	}
+	c.dyn.(*fake.FakeDynamicClient).PrependReactor("patch", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "leases"}, "corral-vdi-office-1", errors.New("changed"))
+	})
+	if ok, err := c.Borrow(t.Context(), one(), until); err != nil || ok {
+		t.Fatalf("borrowed a Lease that changed: %v %v", ok, err)
 	}
 }
 

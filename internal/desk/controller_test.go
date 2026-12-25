@@ -30,10 +30,55 @@ type world struct {
 	listErr error
 	yes     map[string]string // the last version that a person said yes to, by Lease
 	hit     []string          // people whose desktop restarted without their word
+	using   map[string]bool   // VMs that a person started
+	retry   map[string]string // the version that failed on a person's desktop while they were away
+}
+
+// open is Corral's Start for the person who has the desktop. It reads the Lease,
+// and starts the desktop when the caller says so.
+func (w *world) open(name string) (start func(), ok bool) {
+	v := w.vm(name)
+	if !v.persons() || v.Lease.Mark.By != "" || !v.Stopped {
+		return nil, false
+	}
+	return func() {
+		if v.Stopped {
+			_ = w.Start(w.t.Context(), name)
+			w.using[name] = true
+		}
+		if v.Lease != nil {
+			v.Lease.Over = false
+		}
+	}, true
+}
+
+// shut is what Corral does when a session is over: the desktop stops, and the
+// person keeps it.
+func (w *world) shut(name string) {
+	v := w.vm(name)
+	_ = w.Stop(w.t.Context(), name)
+	w.using[name], v.Lease.Over = false, true
+}
+func (w *world) Borrow(_ context.Context, vm VM, until time.Time) (bool, error) {
+	l := w.vm(vm.Name).Lease
+	if l == nil || l.Version != vm.Lease.Version || l.Mark.By != "" {
+		return false, nil
+	}
+	l.Mark = ParseMark(StopMark(until))
+	return true, nil
+}
+func (w *world) Begin(_ context.Context, vm VM) error {
+	w.vm(vm.Name).Lease.Began = true
+	return nil
+}
+func (w *world) Return(_ context.Context, vm VM) error {
+	l := w.vm(vm.Name).Lease
+	l.Began, l.Mark = false, Mark{}
+	return nil
 }
 
 func newWorld(t *testing.T, n int) (*world, *Controller) {
-	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}, yes: map[string]string{}}
+	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}, yes: map[string]string{}, using: map[string]bool{}, retry: map[string]string{}}
 	for i := range n {
 		w.vms = append(w.vms, &VM{Name: fmt.Sprintf("office-%d", i+1), UID: fmt.Sprintf("uid-%d", i+1), Pool: "office", Fleet: "office", Stopped: true})
 	}
@@ -205,11 +250,14 @@ func (w *world) live() {
 		if !v.Ready || given == "" || d.Status.Config.RenderedVersion == given {
 			continue
 		}
-		if v.taken() && w.yes[v.Lease.Version] != given {
+		if (v.taken() || w.using[v.Name]) && w.yes[v.Lease.Version] != given && w.retry[v.Name] != given {
 			w.hit = append(w.hit, fmt.Sprintf("%s of %s: given %s, fleet %s, lease %+v, failed %q, on %s", v.Name, v.Lease.Holder, given, w.version, *v.Lease, d.Metadata.Labels[DeviceFailed], d.Metadata.Labels[DeviceUpdates]))
 		}
 		d.Status.Conditions = nil
 		if w.bad[given] {
+			if v.borrowed() {
+				w.retry[v.Name] = given
+			}
 			d.Status.Conditions = append(d.Status.Conditions, cond("no such image"))
 			continue
 		}
@@ -497,12 +545,37 @@ func TestRandomDays(t *testing.T) {
 	})
 }
 
+// The same when people keep their desktops: it is enough that they are away.
+func TestRandomDaysThenAllAreAway(t *testing.T) {
+	randomDays(t, func(seed uint64, w *world, c *Controller) {
+		w.version = "last"
+		held := map[string]*Lease{}
+		for _, v := range w.vms {
+			if v.persons() && v.Lease.Mark.By == "" {
+				w.shut(v.Name)
+				held[v.Name] = v.Lease
+			}
+		}
+		for _, s := range w.rounds(c, 300) {
+			joined := w.device(w.vm(s.VM)) != nil // one that never joined asks when its person starts it
+			if joined && (s.State != "up to date" || s.Image != "desk:last") {
+				t.Fatalf("seed %d: %+v", seed, s)
+			}
+		}
+		for name, l := range held {
+			if v := w.vm(name); v.Lease != l || l.Holder != "person" || l.Mark.By != "" || !v.Stopped {
+				t.Fatalf("seed %d: %s: %+v %+v", seed, name, v, l)
+			}
+		}
+	})
+}
+
 // leave ends the claims of all persons.
 func (w *world) leave() {
 	for _, v := range w.vms {
 		if v.taken() {
 			_ = w.Stop(w.t.Context(), v.Name)
-			v.Lease = nil
+			v.Lease, w.using[v.Name] = nil, false
 		}
 	}
 }
@@ -577,15 +650,28 @@ func randomDays(t *testing.T, end func(seed uint64, w *world, c *Controller)) {
 		next := 1
 		for range 200 {
 			v := w.vms[r.IntN(len(w.vms))]
-			switch r.IntN(12) {
+			var late func()
+			switch r.IntN(14) {
 			case 0, 1:
 				if w.lease(v.Name, "person") {
 					_ = w.Start(t.Context(), v.Name)
+					w.using[v.Name] = true
 				}
 			case 2, 3:
 				if v.taken() {
 					_ = w.Stop(t.Context(), v.Name)
-					v.Lease = nil
+					v.Lease, w.using[v.Name] = nil, false
+				}
+			case 12:
+				if v.taken() && !v.Stopped {
+					w.shut(v.Name)
+				}
+			case 13:
+				if start, ok := w.open(v.Name); ok {
+					if late = start; r.IntN(2) == 0 {
+						start()
+						late = nil
+					}
 				}
 			case 4:
 				if r.IntN(4) == 0 {
@@ -600,6 +686,13 @@ func randomDays(t *testing.T, end func(seed uint64, w *world, c *Controller)) {
 				if v.taken() {
 					v.Lease.Now = v.Lease.Ready
 				}
+			}
+			if late != nil { // the controller looks between Corral's look and its start
+				if _, err := c.Round(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				w.now = w.now.Add(20 * time.Second)
+				late()
 			}
 			w.rounds(c, 1)
 		}
@@ -691,5 +784,130 @@ func TestCredentialWarning(t *testing.T) {
 	got := credentials([]VM{{Pool: "a", CredentialEnds: now}, {Pool: "a", CredentialEnds: now.Add(day)}, {Pool: "a"}, {Pool: "b"}})
 	if !slices.Equal(got, []Credential{{"a", now.Add(day)}}) {
 		t.Errorf("%+v", got)
+	}
+}
+
+// joined is a pool where Ana had office-1, and Corral ended her session.
+func joined(t *testing.T, n int) (*world, *Controller, *Lease) {
+	t.Helper()
+	w, c := newWorld(t, n)
+	w.rounds(c, 30*n)
+	w.lease("office-1", "ana")
+	_ = w.Start(t.Context(), "office-1")
+	w.using["office-1"], w.vm("office-1").Assigned = true, "ana" // Corral writes both
+	return w, c, w.vm("office-1").Lease
+}
+
+// A persistent desktop stays with its person after their session. It updates
+// while it is off, and stays theirs.
+func TestDesktopUpdatesWhileItsPersonIsAway(t *testing.T) {
+	w, c, lease := joined(t, 1)
+	w.version = "v2"
+	w.rounds(c, 20)
+	if w.image("office-1") != "desk:v1" {
+		t.Fatal("it updated while Ana works")
+	}
+	w.shut("office-1")
+	refused := false
+	for range 20 {
+		w.rounds(c, 1)
+		if _, ok := w.open("office-1"); !ok {
+			refused = true
+		}
+	}
+	v := w.vm("office-1")
+	if w.image("office-1") != "desk:v2" || !refused {
+		t.Fatalf("runs %s, a start was refused: %v", w.image("office-1"), refused)
+	}
+	if v.Lease != lease || v.Lease.Holder != "ana" || v.Lease.Mark.By != "" || v.Lease.Began || v.Lease.Ready != "" || !v.Stopped {
+		t.Fatalf("Ana does not have it back as it was: %+v %+v", v, v.Lease)
+	}
+	if _, ok := w.open("office-1"); !ok {
+		t.Fatal("Ana cannot start it")
+	}
+}
+
+func TestPersonIsFasterThanTheController(t *testing.T) {
+	w, c, lease := joined(t, 1)
+	w.shut("office-1")
+	w.version = "v2"
+	start, _ := w.open("office-1")
+	if _, err := c.Round(t.Context()); err != nil || lease.Mark.By != Holder {
+		t.Fatalf("not borrowed: %+v %v", lease, err)
+	}
+	w.now = w.now.Add(lookAgain - time.Second)
+	if _, err := c.Round(t.Context()); err != nil || lease.Began {
+		t.Fatalf("it did not wait to look again: %v", err)
+	}
+	start()
+	w.rounds(c, 20)
+	if w.image("office-1") != "desk:v1" || lease.Mark.By != "" || w.vm("office-1").Stopped {
+		t.Fatalf("Ana lost it: %+v", lease)
+	}
+}
+
+func TestFreeDesktopTriesTheVersionFirst(t *testing.T) {
+	w, c, lease := joined(t, 2)
+	w.shut("office-1")
+	w.version, w.bad["v2"] = "v2", true
+	w.rounds(c, 40)
+	if d := w.device(w.vm("office-1")); d.TemplateVersion() == "v2" || lease.Mark.By != "" {
+		t.Fatal("the bad version went to Ana's desktop")
+	}
+	w.version = "v3"
+	w.rounds(c, 60)
+	if w.image("office-1") != "desk:v3" || w.image("office-2") != "desk:v3" {
+		t.Fatalf("runs %s and %s", w.image("office-1"), w.image("office-2"))
+	}
+}
+
+func TestBadVersionOnThePersonsDesktop(t *testing.T) {
+	w, c, lease := joined(t, 1)
+	w.shut("office-1")
+	w.version, w.bad["v2"] = "v2", true
+	states := w.rounds(c, 40)
+	if states[0].State != "failed" || lease.Holder != "ana" || lease.Mark.By != "" || !w.vm("office-1").Stopped {
+		t.Fatalf("%+v %+v", states, lease)
+	}
+}
+
+// An update that hangs ends before Corral takes the desktop back.
+func TestBorrowedDesktopThatNeverFinishes(t *testing.T) {
+	w, c, lease := joined(t, 1)
+	w.shut("office-1")
+	w.version = "v2"
+	w.rounds(c, 4)
+	if !lease.Began {
+		t.Fatalf("it did not begin: %+v", lease)
+	}
+	until := lease.Mark.Until
+	for lease.Mark.By == Holder {
+		w.vm("office-1").Ready = false // the agent stops talking
+		if _, err := c.Round(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if w.now = w.now.Add(time.Minute); w.now.After(until) {
+			t.Fatal("it still has the desktop when Corral takes it back")
+		}
+	}
+	if v := w.vm("office-1"); !v.Stopped || lease.Holder != "ana" || w.device(v).Metadata.Labels[DeviceFailed] != "v2" {
+		t.Fatalf("%+v %+v", v, lease)
+	}
+}
+
+// Corral has the desktop for itself while it stops or releases it.
+func TestCorralsOwnMark(t *testing.T) {
+	w, c, lease := joined(t, 1)
+	w.shut("office-1")
+	lease.Mark = ParseMark("2026-01-02T00:00:00Z corral-1 release")
+	w.version = "v2"
+	w.rounds(c, 20)
+	if lease.Mark.By != "corral-1" || w.image("office-1") != "desk:v1" {
+		t.Fatalf("%+v", lease)
+	}
+	for text, want := range map[string]Mark{"": {}, "broken": {By: "broken"}} {
+		if got := ParseMark(text); got != want {
+			t.Errorf("%q: %+v", text, got)
+		}
 	}
 }
