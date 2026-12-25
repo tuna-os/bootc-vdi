@@ -139,7 +139,8 @@ writer wins:
 - **A desktop whose person is away:** at the end of a session, Corral stops a desktop
   and leaves the claim to its person. If it waited until they give it back, most
   desktops would never update. So the controller borrows it: it writes the mark on
-  the claim that Corral uses for its own stops (`corral.dev/vdi-release`). While
+  the claim that Corral uses for its own stops (`corral.dev/vdi-release`), with the
+  word `update`. While
   that is there, Corral does not start the desktop or give it to anybody. After 30
   seconds the controller looks again. If the person was faster, it takes the mark
   away. Else it updates the desktop, stops it and takes the mark away. The mark has
