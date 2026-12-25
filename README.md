@@ -11,8 +11,8 @@ Virtual desktops from one bootc image, that keep themselves up to date.
 This project connects the three: desktops join Flight Control by themselves, and
 an update waits while a person uses the desktop.
 
-**Status:** early. The plugin works in the test cluster below. There is no
-release yet, so you build it yourself.
+**Status:** early. The plugin works in the test cluster below, and nobody runs it
+for real yet that we know of.
 
 ## Use it
 
@@ -22,20 +22,24 @@ version of your service, and cloud-init. `scripts/kind.sh` has such an image.
 If your registry needs a sign-in or has its own CA, the image needs those too:
 each desktop pulls its updates itself.
 
-1. Build the plugin, and the image for the controller:
+1. Install the plugin. Corral then takes only files that this repository's release
+   workflow has signed, also for updates:
 
    ```sh
-   go build -o ~/.local/share/corral/plugins/ ./cmd/corral-bootc-vdi
-   podman build -t registry.example.com/bootc-vdi:dev . && podman push registry.example.com/bootc-vdi:dev
+   corral marketplace add tuna-os \
+     https://github.com/tuna-os/bootc-vdi/releases/latest/download/marketplace-index.json \
+     --signer-identity https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/heads/main \
+     --signer-issuer https://token.actions.githubusercontent.com
+   corral plugin install tuna-os/bootc-vdi
    ```
 
 2. Install the controller. Name the namespace of your pools:
 
    ```sh
-   corral bootc-vdi install --namespace corral-vms --image registry.example.com/bootc-vdi:dev
+   corral bootc-vdi install --namespace corral-vms
    ```
 
-   It finds Flight Control and copies its CA, shows what the controller may do,
+   The plugin knows the image of its own release. It finds Flight Control and copies its CA, shows what the controller may do,
    and asks. For GitOps, `--dry-run` prints the YAML, which is that of
    [`deploy/`](deploy/). For pools in more namespaces, name them all:
    `--namespace desks,labs`. Flags for the controller come after `--`, for
@@ -132,11 +136,17 @@ the same script.
 
 ## Release
 
-A tag like `v0.1.0` starts the `release` workflow. It publishes the controller's
-image, the plugin for Linux and macOS on amd64 and arm64, checksums, and an index
-for `corral marketplace add`. All are signed by the workflow with Sigstore. There
-was no release yet, so only `scripts/release.sh`, which builds the files, was
-tried.
+The `release` workflow releases `main` by itself, after `ci` and `kind` have
+passed:
+
+- at once, when notes for a new version land in `docs/releases/`, such as
+  `v0.2.0.md`
+- otherwise a week after the last release, as the next patch version, if something
+  that it ships has changed
+
+It publishes the controller's image, the plugin for Linux and macOS on amd64 and
+arm64, checksums, and an index for `corral marketplace add`. The workflow signs all
+of them with Sigstore. To pause it, disable it in the Actions tab.
 
 ## License
 
