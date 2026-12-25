@@ -8,7 +8,7 @@
 #   scripts/kind.sh test    # people come and go while the image changes
 #   scripts/kind.sh down    # delete the cluster and the registry
 #
-# Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, and podman
+# Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, node, and podman
 # through sudo. `up` adds one line to /etc/hosts for the API's name. About 12 GB
 # of memory and 60 GB of disk.
 # This is for tests only: the registry has no TLS and no sign-in.
@@ -29,6 +29,8 @@ NS=desks
 POOL=office
 FLEET=office
 SIZE=2
+PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION:-1.63.0}
+DASHBOARD=127.0.0.1:18006
 # The image has this name everywhere, and the VMs get it from the registry here
 # through a mirror setting. It does not exist on ghcr.io.
 IMAGE=ghcr.io/tuna-os/bootc-vdi-test
@@ -235,6 +237,23 @@ online() { [ -n "$2" ] && [ "$(boot_of "$1")" != "$2" ]; }
 members() { kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o name | cut -d/ -f2; }
 one_failed() { desks status --json | jq -e '.desktops | any(.state == "failed")'; }
 
+# Ana and Ben use Corral's dashboard, each in a browser of their own.
+dashboard() {
+  local node=$WORK/node
+  [ -d "$node/node_modules/playwright" ] ||
+    npm install --silent --no-fund --no-audit --prefix "$node" "playwright@$PLAYWRIGHT_VERSION"
+  "$node/node_modules/.bin/playwright" install --with-deps chromium
+  mkdir -p "$WORK/shots"
+  # Nobody opens a console here, so no desktop may go back for that reason.
+  CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_VDI_DISCONNECT_GRACE=0 CORRAL_ADMINS=admin \
+    corral web --addr "$DASHBOARD" >"$WORK/dashboard.log" 2>&1 &
+  # shellcheck disable=SC2064 # this process, and not a later one
+  trap "kill $! 2>/dev/null || true" EXIT
+  until_ok 60 "the dashboard answers" curl -fsS -o /dev/null "http://$DASHBOARD/api/capabilities"
+}
+# person WHO get|full|asked|update|leave NAME: see person.js.
+person() { NODE_PATH=$WORK/node/node_modules SHOTS=$WORK/shots node "$ROOT/scripts/person.js" "http://$DASHBOARD" "$@"; }
+
 controller() {
   docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
   kind load docker-image bootc-vdi:dev --name "$CLUSTER"
@@ -326,10 +345,13 @@ pool() {
 }
 
 test_all() {
-  local ana other boot broken offered
+  local ana other boot broken
+
+  say "The dashboard"
+  dashboard
 
   say "The image changes while Ana works"
-  vdi assign "$POOL" ana
+  person ana get "$POOL"
   ana=$(desktop_of ana)
   [ -n "$ana" ] || fail "Ana did not get a desktop"
   other=$(members | grep -vx "$ana")
@@ -338,7 +360,8 @@ test_all() {
   fleet v2
   until_ok 60 "the free desktop is reserved for its update" held_by "$other" bootc-vdi
   if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
-  ok "Ben does not get the desktop that updates"
+  person ben full "$POOL"
+  ok "Ben does not get the desktop that updates, and the page offers none"
   until_ok 900 "the free desktop runs the new image" good "$other" v2
   until_ok 180 "the free desktop is free again" free "$other"
   is "$ana" "update waits" || fail "Ana's desktop: $(state "$ana")"
@@ -346,13 +369,13 @@ test_all() {
   [ "$(boot_of "$ana")" = "$boot" ] || fail "Ana's desktop restarted while in use"
   held_by "$ana" ana || fail "Ana lost the desktop"
   ok "Ana's desktop kept its image and did not restart"
-  vdi assign "$POOL" ben
+  person ben get "$POOL"
   held_by "$other" ben || fail "Ben did not get the free desktop"
   ok "Ben gets the other desktop now"
-  vdi unassign "$ana"
+  person ana leave "$ana"
   until_ok 900 "Ana's desktop updated after Ana left" good "$ana" v2
   until_ok 180 "Ana's desktop is free again" free "$ana"
-  vdi unassign "$other"
+  person ben leave "$other"
   until_ok 180 "Ben's desktop is free again" free "$other"
 
   say "A version that fails"
@@ -362,17 +385,15 @@ test_all() {
   [ "$(wc -w <<<"$broken")" = 1 ] || fail "more than one desktop tried the version"
   other=$(members | grep -vx "$broken")
   desks status
-  vdi assign "$POOL" ana
+  person ana get "$POOL"
   held_by "$other" ana || fail "Ana did not get the good desktop"
   ok "Ana gets the good desktop and not the failed one"
   until_ok 300 "Ana's desktop is on" online "$other" "$(boot_of "$other")"
   fleet v2 /etc/corral-good
   until_ok 900 "the next version repairs the failed desktop" good "$broken" v2
   is "$other" "update waits" || fail "Ana's desktop: $(state "$other")"
-  offered=$(kubectl -n "$NS" get lease "corral-vdi-$other" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-update-ready}')
-  [ -n "$offered" ] || fail "Corral cannot show Ana that an update waits"
-  ok "Ana's claim says that version $offered waits"
-  desks update-now "$other"
+  until_ok 60 "the page tells Ana that an update waits" person ana asked "$other"
+  person ana update "$other"
   until_ok 600 "Ana's desktop updates when Ana says so" good "$other" v2
   held_by "$other" ana || fail "Ana lost the desktop"
   desks status
