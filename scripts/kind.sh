@@ -269,6 +269,25 @@ dashboard() {
 # person WHO get|full|asked|update|updating|look|start|leave NAME: see person.js.
 person() { NODE_PATH=$WORK/node/node_modules SHOTS=$WORK/shots node "$ROOT/scripts/person.js" "http://$DASHBOARD" "$@"; }
 
+# answering N: how many copies of Flight Control's service run. With 0, nobody gets an answer.
+answering() {
+  local pods
+  pods=$(kubectl -n flightctl get deployment/flightctl-api -o json | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')
+  kubectl -n flightctl scale deployment/flightctl-api --replicas="$1"
+  if [ "$1" = 0 ]; then
+    kubectl -n flightctl delete pod -l "$pods" --grace-period=1 # no slow goodbye
+    until_ok 120 "Flight Control does not answer" away
+  else
+    kubectl -n flightctl rollout status deployment/flightctl-api --timeout=180s
+    until_ok 120 "Flight Control answers again" flightctl get fleets
+  fi
+}
+away() { ! flightctl get fleets >/dev/null 2>&1; }
+
+# started_again VM OLD: the desktop runs, and not as the same machine as before.
+start_of() { kubectl -n "$NS" get vmi "$1" -o jsonpath='{.metadata.uid}'; }
+started_again() { running "$1" && [ "$(start_of "$1")" != "$2" ]; }
+
 controller() {
   docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
   kind load docker-image bootc-vdi:dev --name "$CLUSTER"
@@ -360,7 +379,7 @@ pool() {
 }
 
 test_all() {
-  local ana other boot broken
+  local ana other boot machine broken
 
   say "The dashboard"
   dashboard
@@ -377,6 +396,10 @@ test_all() {
   if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
   person ben full "$POOL"
   ok "Ben does not get the desktop that updates, and the page offers none"
+  until_ok 300 "the free desktop runs for its update" running "$other"
+  machine=$(start_of "$other")
+  kubectl -n "$NS" delete pod -l "vm.kubevirt.io/name=$other" --wait=false
+  until_ok 300 "its machine goes away, and it starts again" started_again "$other" "$machine"
   until_ok 900 "the free desktop runs the new image" good "$other" v2
   until_ok 180 "the free desktop is free again" free "$other"
   is "$ana" "update waits" || fail "Ana's desktop: $(state "$ana")"
@@ -436,10 +459,18 @@ test_all() {
   "$WORK/bin/virtctl" -n "$NS" stop "$other"
 
   until_ok 300 "the controller borrows it again" borrowed "$other"
+  answering 0
+  until_ok 60 "Ana can have it while Flight Control is away" theirs "$other"
+  answering 1
+  until_ok 300 "the controller borrows it when Flight Control is back" borrowed "$other"
   [ "$(start_code ana "$other")" = 409 ] || fail "Ana can start a desktop that updates"
   until_ok 300 "it runs for the update" running "$other"
   person ana updating "$other"
   kubectl -n bootc-vdi delete pod --all --wait=false
+  answering 0
+  sleep 60
+  held_by "$other" ana || fail "Ana lost the desktop while Flight Control was away"
+  answering 1
   until_ok 900 "Ana's desktop updated while Ana was away, also with a new controller" good "$other" v2
   until_ok 180 "it is off, and Ana can have it again" theirs "$other"
   held_by "$other" ana || fail "Ana lost the desktop"

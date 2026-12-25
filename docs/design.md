@@ -157,6 +157,12 @@ updates although a person has kept it for weeks, is not built.
 The controller keeps nothing in memory that it needs: the Lease and the labels of
 the device say where it was, so it can restart at any time.
 
+If Flight Control does not answer, the controller gives back each desktop that it
+borrowed and did not start yet, so nobody waits for a server that is away. An
+update that has begun goes on when Flight Control answers again. Until then its
+person cannot start the desktop, for an hour at most: then Corral stops it, and
+they can.
+
 A controller that goes away must not leave a desktop in the middle of this.
 `corral bootc-vdi uninstall` first tells it to finish what it has begun and to
 take no more desktops, and removes it when the labels are off and the claims are

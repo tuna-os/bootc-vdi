@@ -27,6 +27,7 @@ type world struct {
 	silent  bool            // agents do not ask to join
 	leases  int
 	stopErr error
+	away    error // Flight Control does not answer
 	listErr error
 	yes     map[string]string // the last version that a person said yes to, by Lease
 	hit     []string          // people whose desktop restarted without their word
@@ -183,7 +184,7 @@ func (w *world) Devices(_ context.Context, selector string) ([]flightctl.Device,
 	for _, d := range w.devices {
 		out = append(out, *d)
 	}
-	return out, nil
+	return out, w.away
 }
 func (w *world) Requests(context.Context) ([]flightctl.Request, error) {
 	return slices.Clone(w.asks), nil
@@ -843,6 +844,42 @@ func TestPersonIsFasterThanTheController(t *testing.T) {
 	w.rounds(c, 20)
 	if w.image("office-1") != "desk:v1" || lease.Mark.By != "" || w.vm("office-1").Stopped {
 		t.Fatalf("Ana lost it: %+v", lease)
+	}
+}
+
+// Nobody waits for a Flight Control that does not answer, if the update has not
+// begun. One that has begun goes on when it answers again.
+func TestFlightControlIsAway(t *testing.T) {
+	for _, began := range []bool{false, true} {
+		w, c, lease := joined(t, 1)
+		w.shut("office-1")
+		w.version = "v2"
+		if _, err := c.Round(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if began {
+			w.now = w.now.Add(lookAgain)
+			if _, err := c.Round(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if lease.Mark.By != Holder || lease.Began != began {
+			t.Fatalf("began %v: %+v", began, lease)
+		}
+		w.away = errors.New("connection refused")
+		for range 3 {
+			if _, err := c.Round(t.Context()); !errors.Is(err, w.away) {
+				t.Fatalf("the round says %v", err)
+			}
+		}
+		if _, ok := w.open("office-1"); ok == began {
+			t.Fatalf("began %v: Ana can start it: %v", began, ok)
+		}
+		w.away = nil
+		w.rounds(c, 20)
+		if _, ok := w.open("office-1"); !ok || w.image("office-1") != "desk:v2" || lease.Holder != "ana" {
+			t.Fatalf("began %v: Ana can start it: %v, runs %s, %+v", began, ok, w.image("office-1"), lease)
+		}
 	}
 }
 

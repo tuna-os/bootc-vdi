@@ -97,6 +97,25 @@ func TestVMs(t *testing.T) {
 	}
 }
 
+// A desktop that crashed, or that a person turned off from the inside, is off.
+// KubeVirt keeps its instance. One that still shuts down is not.
+func TestVMThatEndedByItself(t *testing.T) {
+	for _, test := range []struct {
+		status, phase string
+		stopped       bool
+	}{
+		{"Stopped", "Succeeded", true}, {"Stopped", "Failed", true},
+		{"Stopped", "Running", false}, {"Stopping", "Succeeded", false}, {"CrashLoopBackOff", "Failed", false},
+	} {
+		text := strings.Replace(objects, "printableStatus: Running", "printableStatus: "+test.status, 1)
+		text = strings.Replace(text, "phase: Running", "phase: "+test.phase, 1)
+		got, err := clusterOf(t, text).VMs(t.Context())
+		if err != nil || got[0].Stopped != test.stopped {
+			t.Errorf("%s, instance %s: %+v %v", test.status, test.phase, got[0], err)
+		}
+	}
+}
+
 // Also the VM that is in no pool counts, and no answer is an error.
 func TestUIDs(t *testing.T) {
 	c := cluster(t)
