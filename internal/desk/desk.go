@@ -32,6 +32,9 @@ const (
 	// version that they said yes to. Both end with the claim.
 	AnnoUpdateReady = "corral.dev/vdi-update-ready"
 	AnnoUpdateNow   = "corral.dev/vdi-update-now"
+	// AnnoUpdateBy is there too if the pool has a limit: from then on, we do not
+	// wait for a yes. Corral shows it, so it never comes forward.
+	AnnoUpdateBy = "corral.dev/vdi-update-by"
 
 	// AnnoStoppedAt is on the Lease of a person whose session is over: Corral has
 	// stopped the desktop and keeps it for them.
@@ -53,6 +56,10 @@ const (
 	// The controller may not read the Secret that has the credential.
 	AnnoCredentialEnds = "bootc-vdi.corral.dev/credential-ends"
 
+	// AnnoLimit is on a VM too: how long an update of its pool waits for a person.
+	// It counts for all VMs of the pool.
+	AnnoLimit = "bootc-vdi.corral.dev/update-within"
+
 	// On the device. Only a device with DeviceUpdates=on is in the fleet.
 	DevicePool    = "corral.dev/pool"
 	DeviceSpace   = "corral.dev/namespace"
@@ -67,11 +74,12 @@ type Lease struct {
 	Holder  string
 	Since   time.Time
 	Version string
-	Ready   string // AnnoUpdateReady
-	Now     string // AnnoUpdateNow
-	Over    bool   // AnnoStoppedAt: the person's session is over
-	Mark    Mark   // AnnoMark
-	Began   bool   // AnnoBorrowed
+	Ready   string    // AnnoUpdateReady
+	Now     string    // AnnoUpdateNow
+	By      time.Time // AnnoUpdateBy
+	Over    bool      // AnnoStoppedAt: the person's session is over
+	Mark    Mark      // AnnoMark
+	Began   bool      // AnnoBorrowed
 }
 
 // Mark is who has a person's desktop to themselves, and until when.
@@ -104,7 +112,8 @@ type VM struct {
 	Ready                  bool   // it has a running instance
 	BoardUUID              string // of the running instance
 	Lease                  *Lease
-	CredentialEnds         time.Time // zero: not known
+	CredentialEnds         time.Time     // zero: not known
+	Limit                  time.Duration // AnnoLimit; 0: none
 }
 
 // ours means that nobody else starts, stops or gets the desktop: it is reserved, or
@@ -146,9 +155,9 @@ type Cluster interface {
 	Begin(ctx context.Context, vm VM) error
 	// Return takes the mark away, and the person can start the desktop again.
 	Return(ctx context.Context, vm VM) error
-	// Offer tells the person who has the VM that version waits for them. Empty
-	// takes the offer back.
-	Offer(ctx context.Context, vm VM, version string) error
+	// Offer tells the person who has the VM that version waits for them, until by
+	// if that is not zero. An empty version takes the offer back.
+	Offer(ctx context.Context, vm VM, version string, by time.Time) error
 	// Release deletes the Lease, if it is still the one that vm shows.
 	Release(ctx context.Context, vm VM) error
 }
@@ -216,6 +225,18 @@ func credentials(vms []VM) []Credential {
 			out = append(out, Credential{vm.Pool, vm.CredentialEnds})
 		} else if vm.CredentialEnds.After(out[i].Ends) {
 			out[i].Ends = vm.CredentialEnds
+		}
+	}
+	return out
+}
+
+// limits has the limit for each pool that has one. limit writes it on each VM, so
+// after one that stopped in the middle the longest counts, and new VMs have it too.
+func limits(vms []VM) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	for _, vm := range vms {
+		if vm.Limit > out[vm.Pool] {
+			out[vm.Pool] = vm.Limit
 		}
 	}
 	return out

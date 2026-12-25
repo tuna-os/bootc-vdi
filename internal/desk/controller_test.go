@@ -32,6 +32,7 @@ type world struct {
 	yes     map[string]string // the last version that a person said yes to, by Lease
 	hit     []string          // people whose desktop restarted without their word
 	using   map[string]bool   // VMs that a person started
+	past    map[string]bool   // people whose last day has come, by Lease
 	retry   map[string]string // the version that failed on a person's desktop while they were away
 }
 
@@ -79,7 +80,7 @@ func (w *world) Return(_ context.Context, vm VM) error {
 }
 
 func newWorld(t *testing.T, n int) (*world, *Controller) {
-	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}, yes: map[string]string{}, using: map[string]bool{}, retry: map[string]string{}}
+	w := &world{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), version: "v1", bad: map[string]bool{}, yes: map[string]string{}, using: map[string]bool{}, retry: map[string]string{}, past: map[string]bool{}}
 	for i := range n {
 		w.vms = append(w.vms, &VM{Name: fmt.Sprintf("office-%d", i+1), UID: fmt.Sprintf("uid-%d", i+1), Pool: "office", Fleet: "office", Stopped: true})
 	}
@@ -158,11 +159,15 @@ func (w *world) Renew(_ context.Context, vm VM) error {
 	w.vm(vm.Name).Lease.Since = w.now
 	return nil
 }
-func (w *world) Offer(_ context.Context, vm VM, version string) error {
+func (w *world) Offer(_ context.Context, vm VM, version string, by time.Time) error {
 	l := w.vm(vm.Name).Lease
 	if l.Version != vm.Lease.Version || l.Holder == Holder {
 		return errors.New("an offer to nobody")
 	}
+	if !by.IsZero() && !l.By.IsZero() && !by.Equal(l.By) {
+		return errors.New("another date than the person has seen")
+	}
+	l.By = by
 	if l.Ready = version; version == "" {
 		l.Now = ""
 	}
@@ -228,6 +233,9 @@ func (w *world) live() {
 		if v.Lease != nil && v.Lease.Now != "" {
 			w.yes[v.Lease.Version] = v.Lease.Now
 		}
+		if v.Lease != nil && !v.Lease.By.IsZero() && !w.now.Before(v.Lease.By) {
+			w.past[v.Lease.Version] = true
+		}
 		d := w.device(v)
 		if d == nil {
 			if v.Ready && !w.silent && !w.asked(v) {
@@ -251,7 +259,7 @@ func (w *world) live() {
 		if !v.Ready || given == "" || d.Status.Config.RenderedVersion == given {
 			continue
 		}
-		if (v.taken() || w.using[v.Name]) && w.yes[v.Lease.Version] != given && w.retry[v.Name] != given {
+		if (v.taken() || w.using[v.Name]) && w.yes[v.Lease.Version] != given && !w.past[v.Lease.Version] && w.retry[v.Name] != given {
 			w.hit = append(w.hit, fmt.Sprintf("%s of %s: given %s, fleet %s, lease %+v, failed %q, on %s", v.Name, v.Lease.Holder, given, w.version, *v.Lease, d.Metadata.Labels[DeviceFailed], d.Metadata.Labels[DeviceUpdates]))
 		}
 		d.Status.Conditions = nil
@@ -624,6 +632,107 @@ func TestDrain(t *testing.T) {
 	})
 }
 
+func TestLastDay(t *testing.T) {
+	start := func(t *testing.T, n int) (*world, *Controller, *Lease) {
+		w, c := newWorld(t, n)
+		w.vms[n-1].Limit = 24 * time.Hour // it counts for the pool
+		w.rounds(c, 60)
+		w.lease("office-1", "ana")
+		_ = w.Start(t.Context(), "office-1")
+		w.version = "v2"
+		w.rounds(c, 1)
+		return w, c, w.vm("office-1").Lease
+	}
+	t.Run("restarts then, and not before", func(t *testing.T) {
+		w, c, l := start(t, 2)
+		by := l.By
+		if left := by.Sub(w.now); left < 23*time.Hour || left > 24*time.Hour {
+			t.Fatalf("Ana sees %s", by)
+		}
+		w.rounds(c, 60)
+		w.version = "v3" // the date stays
+		w.now = by.Add(-10 * time.Minute)
+		w.rounds(c, 9)
+		if w.image("office-1") != "desk:v1" || !l.By.Equal(by) || l.Ready != "v3" {
+			t.Fatalf("runs %s, %+v", w.image("office-1"), l)
+		}
+		w.rounds(c, 10)
+		if w.image("office-1") != "desk:v3" || l.Holder != "ana" || !l.By.IsZero() || l.Ready != "" {
+			t.Fatalf("runs %s, %+v", w.image("office-1"), l)
+		}
+		w.version = "v4" // from the start again
+		w.rounds(c, 5)
+		if w.image("office-1") != "desk:v3" || l.By.Sub(w.now) < 23*time.Hour {
+			t.Fatalf("runs %s, %+v", w.image("office-1"), l)
+		}
+	})
+	t.Run("a version that failed forces nobody", func(t *testing.T) {
+		w, c, l := start(t, 2)
+		w.version, w.bad["v3"] = "v3", true
+		w.rounds(c, 60)
+		if l.Ready != "" || !l.By.IsZero() {
+			t.Fatalf("still offers %+v", l)
+		}
+		w.now = w.now.Add(48 * time.Hour)
+		w.rounds(c, 20)
+		if w.image("office-1") != "desk:v1" {
+			t.Fatal("it updated")
+		}
+	})
+	t.Run("a failure under the person is not tried again at once", func(t *testing.T) {
+		w, c, l := start(t, 1)
+		w.bad["v2"] = true
+		w.now = l.By
+		w.rounds(c, 20)
+		if l.Ready != "" || !l.By.IsZero() || w.device(w.vm("office-1")).Metadata.Labels[DeviceFailed] != "v2" {
+			t.Fatalf("%+v", l)
+		}
+		w.version = "v3"
+		w.rounds(c, 20)
+		if w.image("office-1") != "desk:v1" || l.Ready != "v3" || l.By.Sub(w.now) < 23*time.Hour {
+			t.Fatalf("runs %s, %+v", w.image("office-1"), l)
+		}
+	})
+	t.Run("without a limit any more", func(t *testing.T) {
+		w, c, l := start(t, 1)
+		w.now = l.By.Add(-5 * time.Minute)
+		w.vms[0].Limit = 0
+		w.rounds(c, 30)
+		if w.image("office-1") != "desk:v1" || !l.By.IsZero() || l.Ready != "v2" {
+			t.Fatalf("runs %s, %+v", w.image("office-1"), l)
+		}
+	})
+	t.Run("not all at once", func(t *testing.T) {
+		w, c := newWorld(t, 4)
+		w.vms[0].Limit = 24 * time.Hour
+		w.rounds(c, 100)
+		for _, v := range w.vms {
+			w.lease(v.Name, "ana")
+			_ = w.Start(t.Context(), v.Name)
+		}
+		w.version = "v2"
+		w.rounds(c, 1)
+		w.now = w.now.Add(24 * time.Hour)
+		on := func() (n int) {
+			for _, d := range w.devices {
+				if d.Metadata.Labels[DeviceUpdates] == "on" {
+					n++
+				}
+			}
+			return n
+		}
+		if _, err := c.Round(t.Context()); err != nil || on() != 1 {
+			t.Fatalf("%d began at once, %v", on(), err)
+		}
+		w.rounds(c, 20)
+		for _, v := range w.vms {
+			if w.image(v.Name) != "desk:v2" {
+				t.Errorf("%s runs %s", v.Name, w.image(v.Name))
+			}
+		}
+	})
+}
+
 func TestDrainTakesTheOfferBack(t *testing.T) {
 	w, c := newWorld(t, 2)
 	w.rounds(c, 60)
@@ -648,6 +757,9 @@ func randomDays(t *testing.T, end func(seed uint64, w *world, c *Controller)) {
 		r := rand.New(rand.NewPCG(seed, 1))
 		w, c := newWorld(t, 4)
 		c.Parallel = 2
+		if seed%2 == 1 { // the other half of the pools has no limit
+			w.vms[0].Limit = 40 * time.Minute
+		}
 		next := 1
 		for range 200 {
 			v := w.vms[r.IntN(len(w.vms))]

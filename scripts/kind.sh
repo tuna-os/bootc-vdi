@@ -304,6 +304,14 @@ credential() {
 }
 # lasts DAYS: the controller knows that the credential is good for so long.
 lasts() { desks status --json | jq -e --argjson days "$1" '.credentials[0].ends | fromdate > now + $days * 86400'; }
+# waits_until VM FROM TO: its person sees a last day that is so many days away. With
+# none, there is no date.
+waits_until() {
+  kubectl -n "$NS" get lease "corral-vdi-$1" -o json | jq -e --arg from "$2" --arg to "${3:-}" '
+    .metadata.annotations["corral.dev/vdi-update-by"] as $by |
+    if $from == "none" then $by == null
+    else $by != null and (($by | fromdate) - now) / 86400 as $left | $left > ($from | tonumber) and $left <= ($to | tonumber) end'
+}
 # left_over DEVICE: status says that its desktop was deleted. gone: it does not.
 left_over() { desks status --json | jq -e --arg d "$1" '.gone // [] | any(.device == $d)'; }
 none_left() { desks status --json | jq -e '.gone // [] | length == 0'; }
@@ -478,6 +486,20 @@ test_all() {
   person ana start "$other"
   until_ok 300 "Ana starts it again" online "$other" "$boot"
   good "$other" v2 || fail "Ana's desktop: $(state "$other")"
+
+  say "The last day of an update"
+  desks limit "$POOL" 7d
+  boot=$(boot_of "$other")
+  fleet v2 /etc/corral-last-day
+  until_ok 60 "Ana gets seven days" waits_until "$other" 6.9 7
+  until_ok 900 "the free desktop updates first" good "$broken" v2
+  waits_until "$other" 6.9 7 || fail "Ana's date moved"
+  [ "$(boot_of "$other")" = "$boot" ] || fail "Ana's desktop restarted before its last day"
+  kubectl -n "$NS" annotate --overwrite lease "corral-vdi-$other" "corral.dev/vdi-update-by=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  until_ok 900 "after them, Ana's desktop updates without a yes" good "$other" v2
+  [ "$(boot_of "$other")" != "$boot" ] || fail "Ana's desktop did not restart"
+  held_by "$other" ana || fail "Ana lost the desktop"
+  until_ok 60 "no date is left" waits_until "$other" none
 
   say "A desktop is deleted"
   local gone kept

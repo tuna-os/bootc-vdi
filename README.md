@@ -72,6 +72,7 @@ and stops it. After that you only change the fleet.
 |---|---|
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi update-now DESKTOP` | Updates a desktop although a person has it. It restarts |
+| `corral bootc-vdi limit POOL 7d` | Updates of the pool wait for a person for 7 days at most. `none` takes the limit away |
 | `corral bootc-vdi clean` | Removes the devices of deleted desktops from Flight Control |
 | `corral bootc-vdi uninstall` | Takes the controller and its rights away |
 
@@ -82,15 +83,15 @@ with `--namespace`.
 
 Corral shows the same: the widget **Desktop updates** and the page **Desktop
 images** come from this plugin. A person whose desktop has an update waiting sees
-**Update** beside it. That button needs a Corral with
-[updates that wait for people](https://github.com/tuna-os/corral/blob/main/docs/vdi.md),
-which is not released yet; `update-now` does the same without it.
+**Update** beside it. That button needs Corral 0.10.0; `update-now` does the same
+without it.
 
 What happens to a desktop:
 
 - **Nobody has it:** the controller reserves it, updates it and gives it back. Two
   of a pool at a time (`--parallel`). Nobody can get it in that time.
-- **A person uses it:** it stays as it is.
+- **A person uses it:** it stays as it is, until they agree or leave. If the pool
+  has a [limit](#a-last-day-for-updates), it restarts after that time.
 - **A person has it and is away:** Corral has stopped it at the end of their session and
   keeps it for them. The controller starts it, updates it and stops it again. Corral
   refuses a start in that time, normally some minutes. The person keeps the desktop
@@ -99,6 +100,25 @@ What happens to a desktop:
 - **The update fails:** Flight Control's agent goes back to the old version. That
   desktop stays reserved, no other desktop of the pool starts that version, and
   the next change of the fleet repairs it.
+
+### A last day for updates
+
+A person who never leaves never updates, also when the update closes a security
+hole. `corral bootc-vdi limit office 7d` sets how long updates of a pool wait. No
+pool has a limit unless you set one.
+
+- The time begins when Corral first tells the person of an update. Corral then shows
+  the date beside the desktop, and warns in an open console an hour, ten minutes and
+  a minute before.
+- After that, the desktop updates and restarts, also under the person. Not all of a
+  pool begin at once, so it can take longer.
+- A person's date never comes forward or moves, also if a newer version comes or you
+  change the limit. `none` takes the dates away too.
+- A free desktop tries the version first, if there is one. A version that failed on a
+  desktop of the pool forces nobody.
+
+This needs a Corral that is newer than 0.10.0. An older one shows no date, and
+removes it from the claim, so nothing is forced.
 
 ### The credential of a pool ends
 
