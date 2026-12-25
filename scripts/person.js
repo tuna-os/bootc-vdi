@@ -44,7 +44,12 @@ const actions = {
   async look(page, pool, desktop) {
     const screen = page.waitForEvent('websocket', (ws) => /\/api\/(vnc|rdp)\//.test(ws.url()));
     await desktop.getByRole('button', { name: 'Connect' }).click();
-    await (await screen).waitForEvent('framereceived');
+    const socket = await screen;
+    await socket.waitForEvent('framereceived').catch(async (e) => {
+      // Without a WebSocket, Corral answers in words why it refuses.
+      const said = await page.request.get(socket.url().replace(/^ws/, 'http'));
+      throw new Error(`${e.message.split('\n')[0]}. Corral says ${said.status()}: ${(await said.text()).trim()}`);
+    });
     await page.waitForTimeout(3000);
   },
   async start(page, pool, desktop) {
