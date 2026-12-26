@@ -50,6 +50,19 @@ async function signIn(page) {
   await page.locator('#vdi-pools tbody tr').first().waitFor();
 }
 
+// back is for after a long wait: the connection to the browser can be gone, and
+// the desk PC can have signed Ana out. Ana signs in again then.
+async function back() {
+  keys('shift');
+  const page = await desk();
+  await page.locator('input[name=who], #vdi-mine tbody tr').first().waitFor();
+  if (await page.locator('input[name=who]').count()) {
+    console.log('the desk PC had signed out; Ana signs in again');
+    await signIn(page);
+  }
+  return page;
+}
+
 async function main() {
   let page = await desk();
   await page.locator('input[name=who]').waitFor();
@@ -97,19 +110,27 @@ async function main() {
     const d = state(vm);
     return d.state === 'up to date' && d.image === version && vmStatus(vm) === 'Stopped' && !(lease(vm).metadata.annotations || {})['corral.dev/vdi-release'];
   });
-  await mine.getByRole('button', { name: 'Start' }).waitFor({ timeout: 180_000 });
+  page = await back();
+  let row = page.locator('#vdi-mine tbody tr').first();
+  await row.getByRole('button', { name: 'Start' }).waitFor({ timeout: 180_000 });
   keys('shift');
-  await sleep(6);
+  await sleep(8);
   mark('The update is done');
-  await mine.getByRole('button', { name: 'Start' }).click();
-  await mine.getByRole('button', { name: 'Connect' }).waitFor({ timeout: 300_000 });
+  await row.getByRole('button', { name: 'Start' }).click();
+  await until(600, 'the desktop runs again', () => {
+    keys('shift');
+    return vmStatus(vm) === 'Running';
+  });
+  page = await back();
+  row = page.locator('#vdi-mine tbody tr').first();
+  await row.getByRole('button', { name: 'Connect' }).waitFor({ timeout: 300_000 });
   await sleep(6);
   keys('shift');
   mark('Ana starts the same desktop again, with the new image');
-  await mine.getByRole('button', { name: 'Connect' }).click();
+  await row.getByRole('button', { name: 'Connect' }).click();
   await sleep(40);
   keys('shift');
-  await sleep(5);
+  await sleep(10);
   mark('The screen of the updated desktop');
   process.exit(0);
 }
