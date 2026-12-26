@@ -151,8 +151,14 @@ writer wins:
 - **A version that fails:** the desktop keeps the claim, and no other desktop of
   the pool starts that version. A new version of the fleet repairs it.
 
-Only a few desktops of a pool update at once. An end of patience, when a desktop
-updates although a person has kept it for weeks, is not built.
+Only a few desktops of a pool update at once.
+
+An admin can set an end of patience for a pool. The controller then writes a date on
+the person's claim, together with the version that waits, and Corral shows it. When
+the date has come, the controller acts as if the person had said yes. The date does
+not move, because the person may have planned with it. If the
+version fails on any desktop of the pool, the controller takes the offer back,
+with its date. The next version starts with a new one.
 
 The controller keeps nothing in memory that it needs: the Lease and the labels of
 the device say where it was, so it can restart at any time.

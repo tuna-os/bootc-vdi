@@ -133,6 +133,33 @@ func joinPatch(vm *unstructured.Unstructured, fleet, secret string, ends time.Ti
 	return json.Marshal(ops)
 }
 
+// Limit writes on each member of a pool how long an update waits for a person. 0
+// takes the limit away.
+func (c *Cluster) Limit(ctx context.Context, pool string, limit time.Duration) (int, error) {
+	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool + "," + desk.LabelFleet})
+	if err != nil {
+		return 0, err
+	}
+	if len(list.Items) == 0 {
+		return 0, fmt.Errorf("pool %q has no desktops in namespace %s that join a fleet: run corral bootc-vdi join first", pool, c.ns)
+	}
+	var value any
+	if limit > 0 {
+		value = limit.String()
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{desk.AnnoLimit: value}}})
+	if err != nil {
+		return 0, err
+	}
+	for i := range list.Items {
+		name := list.Items[i].GetName()
+		if _, err := c.dyn.Resource(vms).Namespace(c.ns).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			return i, fmt.Errorf("changing %s: %w. Run the command again", name, err)
+		}
+	}
+	return len(list.Items), nil
+}
+
 // UpdateNow says yes in the name of the person who has the desktop, as Corral's
 // Update button does. It returns the version.
 func (c *Cluster) UpdateNow(ctx context.Context, vm string) (string, error) {

@@ -203,7 +203,7 @@ func TestUpdateNow(t *testing.T) {
 	if err != nil || vms[0].Lease.Now != "v3" {
 		t.Fatalf("%+v %v", vms, err)
 	}
-	if err := c.Offer(t.Context(), vms[0], ""); err != nil {
+	if err := c.Offer(t.Context(), vms[0], "", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if vms, err = c.VMs(t.Context()); err != nil || vms[0].Lease.Now != "" || vms[0].Lease.Ready != "" {
@@ -214,6 +214,38 @@ func TestUpdateNow(t *testing.T) {
 	}
 	if _, err := c.UpdateNow(t.Context(), "office-2"); err == nil {
 		t.Error("said yes for nobody")
+	}
+}
+
+func TestLimit(t *testing.T) {
+	c := cluster(t)
+	if _, err := c.Limit(t.Context(), "other", time.Hour); err == nil {
+		t.Error("a limit for a pool that does not exist")
+	}
+	pool := func() []desk.VM {
+		t.Helper()
+		got, err := c.VMs(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for _, limit := range []time.Duration{7 * 24 * time.Hour, 0} {
+		if n, err := c.Limit(t.Context(), pool()[0].Pool, limit); err != nil || n != 2 {
+			t.Fatalf("%d %v", n, err)
+		}
+		if got := pool(); got[0].Limit != limit || got[1].Limit != limit {
+			t.Errorf("%s: %+v", limit, got)
+		}
+	}
+	by := time.Date(2026, 1, 8, 9, 0, 0, 0, time.UTC)
+	for _, by := range []time.Time{by, {}} {
+		if err := c.Offer(t.Context(), pool()[0], "v4", by); err != nil {
+			t.Fatal(err)
+		}
+		if l := pool()[0].Lease; l.Ready != "v4" || !l.By.Equal(by) {
+			t.Errorf("%+v", l)
+		}
 	}
 }
 

@@ -83,6 +83,7 @@ func toVM(o *unstructured.Unstructured) desk.VM {
 		vm.Assigned = labels[desk.LabelAssigned]
 	}
 	vm.CredentialEnds, _ = time.Parse(time.RFC3339, notes[desk.AnnoCredentialEnds]) //nolint:errcheck // zero is not known
+	vm.Limit, _ = time.ParseDuration(notes[desk.AnnoLimit])                         //nolint:errcheck // zero is none
 	return vm
 }
 
@@ -128,6 +129,7 @@ func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
 				Over: notes[desk.AnnoStoppedAt] != "", Began: notes[desk.AnnoBorrowed] != "",
 				Mark: desk.ParseMark(notes[desk.AnnoMark]),
 			}
+			vm.Lease.By, _ = time.Parse(time.RFC3339, notes[desk.AnnoUpdateBy])              //nolint:errcheck // zero is none
 			vm.Lease.Since, _ = time.Parse(time.RFC3339Nano, text(l, "spec", "acquireTime")) //nolint:errcheck // zero is very old
 		}
 		out = append(out, vm)
@@ -205,10 +207,12 @@ func (c *Cluster) Renew(ctx context.Context, vm desk.VM) error {
 }
 
 // Offer writes on the Lease of the person who has the VM. Corral shows it.
-func (c *Cluster) Offer(ctx context.Context, vm desk.VM, version string) error {
-	marks := map[string]any{desk.AnnoUpdateReady: version}
+func (c *Cluster) Offer(ctx context.Context, vm desk.VM, version string, by time.Time) error {
+	marks := map[string]any{desk.AnnoUpdateReady: version, desk.AnnoUpdateBy: nil}
 	if version == "" {
-		marks = map[string]any{desk.AnnoUpdateReady: nil, desk.AnnoUpdateNow: nil}
+		marks = map[string]any{desk.AnnoUpdateReady: nil, desk.AnnoUpdateNow: nil, desk.AnnoUpdateBy: nil}
+	} else if !by.IsZero() {
+		marks[desk.AnnoUpdateBy] = by.UTC().Format(time.RFC3339)
 	}
 	_, err := c.mark(ctx, vm, marks)
 	return err

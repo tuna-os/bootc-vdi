@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"text/tabwriter"
@@ -30,7 +32,7 @@ func metadata() map[string]any {
 		"api": "corral.plugin/v1", "name": "bootc-vdi", "version": version,
 		"description":       "Desktops join Flight Control, and update while nobody uses them",
 		"capabilities":      []string{"cli-command"},
-		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "delete the devices of deleted VMs with your own account, when you ask for it"},
+		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits, and restart a desktop in use after a limit that you set", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "delete the devices of deleted VMs with your own account, when you ask for it"},
 		"supportedBackends": []string{"kubevirt"},
 		"ui": map[string]any{
 			"widgets":  []map[string]string{{"id": "pools", "title": "Desktop updates", "icon": "desktop", "command": "ui pools", "refresh": "30s"}},
@@ -63,7 +65,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), cleanCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), cleanCmd(o), uiCmd(o))
 	return c
 }
 
@@ -246,6 +248,62 @@ func updateCmd(o *options) *cobra.Command {
 				return err
 			}
 			fmt.Printf("%s updates to version %s and restarts\n", args[0], wanted)
+			return nil
+		},
+	}
+}
+
+// waits reads a limit such as 7d or 36h. 0 is none.
+func waits(s string) (time.Duration, error) {
+	if s == "none" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		var days int
+		days, err = strconv.Atoi(n)
+		d = time.Duration(days) * 24 * time.Hour
+	}
+	if err != nil || d < time.Hour || d > 365*24*time.Hour {
+		return 0, fmt.Errorf("%q is no limit: give for example 7d or 36h, from 1h to 365d, or none", s)
+	}
+	return d, nil
+}
+
+func limitCmd(o *options) *cobra.Command {
+	return &cobra.Command{
+		Use: "limit POOL TIME|none", Args: cobra.ExactArgs(2),
+		Short: "Set how long an update waits for a person, for example 7d",
+		Long: `Set how long an update waits for a person, for example 7d.
+
+Without a limit, a desktop that a person uses all the time never updates. With
+one, it restarts after that time, also under them. The time begins when Corral
+first tells them of the update.
+
+Corral shows the date beside the desktop, and warns in an open console an hour, ten
+minutes and a minute before. Corral 0.10.0 and older do not show it, so update
+Corral first.
+
+A new limit counts from the next update on: nobody's date comes forward or moves.
+"none" also takes away the dates that people have now.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			limit, err := waits(args[1])
+			if err != nil {
+				return err
+			}
+			cluster, err := o.connect()
+			if err != nil {
+				return err
+			}
+			n, err := cluster.Limit(cmd.Context(), args[0], limit)
+			if err != nil {
+				return err
+			}
+			if limit == 0 {
+				fmt.Printf("Updates of the %d desktops of %s wait until their person agrees or leaves\n", n, args[0])
+				return nil
+			}
+			fmt.Printf("Updates of the %d desktops of %s wait for a person for %s at most. Then the desktop restarts\n", n, args[0], args[1])
 			return nil
 		},
 	}

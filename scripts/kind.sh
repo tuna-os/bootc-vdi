@@ -19,7 +19,7 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-bde74e4af2c414db72069e006ae2d4b890c35ab7}
+CORRAL_COMMIT=${CORRAL_COMMIT:-5207c6c4ddd0b222ed8530985c6e27e50e3715a1}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -304,6 +304,15 @@ credential() {
 }
 # lasts DAYS: the controller knows that the credential is good for so long.
 lasts() { desks status --json | jq -e --argjson days "$1" '.credentials[0].ends | fromdate > now + $days * 86400'; }
+# waits_until VM FROM TO: its person sees a last day that is so many days away. With
+# none, there is no date.
+waits_until() {
+  kubectl -n "$NS" get lease "corral-vdi-$1" -o json | jq -e --arg from "$2" --arg to "${3:-}" '
+    .metadata.annotations["corral.dev/vdi-update-by"] as $by |
+    if $from == "none" then $by == null
+    elif $by == null then false
+    else ((($by | fromdate) - now) / 86400) as $left | $left > ($from | tonumber) and $left <= ($to | tonumber) end'
+}
 # left_over DEVICE: status says that its desktop was deleted. gone: it does not.
 left_over() { desks status --json | jq -e --arg d "$1" '.gone // [] | any(.device == $d)'; }
 none_left() { desks status --json | jq -e '.gone // [] | length == 0'; }
@@ -478,6 +487,20 @@ test_all() {
   person ana start "$other"
   until_ok 300 "Ana starts it again" online "$other" "$boot"
   good "$other" v2 || fail "Ana's desktop: $(state "$other")"
+
+  say "The last day of an update"
+  desks limit "$POOL" 7d
+  boot=$(boot_of "$other")
+  fleet v1 # another image needs a restart; a file alone does not
+  until_ok 60 "Ana gets seven days" waits_until "$other" 6.9 7
+  until_ok 900 "the free desktop updates first" good "$broken" v1
+  waits_until "$other" 6.9 7 || fail "Ana's date moved"
+  [ "$(boot_of "$other")" = "$boot" ] || fail "Ana's desktop restarted before its last day"
+  kubectl -n "$NS" annotate --overwrite lease "corral-vdi-$other" "corral.dev/vdi-update-by=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  until_ok 900 "after them, Ana's desktop updates without a yes" good "$other" v1
+  [ "$(boot_of "$other")" != "$boot" ] || fail "Ana's desktop did not restart"
+  held_by "$other" ana || fail "Ana lost the desktop"
+  until_ok 60 "no date is left" waits_until "$other" none
 
   say "A desktop is deleted"
   local gone kept

@@ -25,6 +25,7 @@ type Controller struct {
 	last     map[string]string    // the last state that was logged, by VM UID
 	joinWait map[string]time.Time // when to try a failed join again, by VM UID and end of the credential
 	began    map[string]time.Time // when an update was first seen, by VM UID and version
+	forced   map[string]int       // updates of a pool that began in this round because of its limit
 }
 
 // staleError is how long a device may still show the error of an older version
@@ -44,9 +45,10 @@ type view struct {
 	VM
 	device  *flightctl.Device
 	request *flightctl.Request
-	version string    // what the fleet wants
-	ends    time.Time // of the pool's credential
-	first   string    // a free desktop that has to run the version before a person's does
+	version string        // what the fleet wants
+	ends    time.Time     // of the pool's credential
+	limit   time.Duration // of the pool: how long an update waits for a person
+	first   string        // a free desktop that has to run the version before a person's does
 	problem string
 }
 
@@ -55,6 +57,23 @@ func (v view) label(key string) string {
 		return ""
 	}
 	return v.device.Metadata.Labels[key]
+}
+
+// by is when the update stops to wait for the person. A person may have seen the
+// time on the Lease, so that one stays, also for a newer version.
+func (v view) by(now time.Time) time.Time {
+	switch {
+	case v.limit == 0:
+		return time.Time{}
+	case !v.Lease.By.IsZero():
+		return v.Lease.By
+	}
+	return now.Add(v.limit).UTC().Truncate(time.Second)
+}
+
+// due means that the update has waited for the person long enough.
+func (v view) due(now time.Time) bool {
+	return v.limit > 0 && v.persons() && !v.Lease.By.IsZero() && !now.Before(v.Lease.By)
 }
 func (v view) on() bool     { return v.label(DeviceUpdates) == "on" }
 func (v view) failed() bool { return v.version != "" && v.label(DeviceFailed) == v.version }
@@ -114,6 +133,7 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 	if c.last == nil {
 		c.last, c.joinWait, c.began = map[string]string{}, map[string]time.Time{}, map[string]time.Time{}
 	}
+	c.forced = map[string]int{}
 	busy, broken := map[string]int{}, map[string]string{}
 	first := firstOnes(views)
 	for _, v := range views {
@@ -203,9 +223,9 @@ func (c *Controller) observe(ctx context.Context, vms []VM) ([]view, *Report, er
 		ends[cred.Pool] = cred.Ends
 	}
 	versions := map[string]string{}
-	views := make([]view, 0, len(vms))
+	views, limit := make([]view, 0, len(vms)), limits(vms)
 	for _, vm := range vms {
-		v := view{VM: vm, ends: ends[vm.Pool]}
+		v := view{VM: vm, ends: ends[vm.Pool], limit: limit[vm.Pool]}
 		if _, ok := versions[vm.Fleet]; !ok {
 			version, err := c.Fleets.FleetVersion(ctx, vm.Fleet)
 			if err != nil && !errors.Is(err, flightctl.ErrNotFound) {
@@ -371,7 +391,7 @@ func (c *Controller) finish(ctx context.Context, v view) (string, string, error)
 		return "updating", "borrowed", err
 	}
 	name, key := v.device.Metadata.Name, v.UID+" "+v.version
-	if v.taken() && !v.said(v.version) && v.device.TemplateVersion() != v.version {
+	if v.taken() && !v.said(v.version) && !v.due(c.Now()) && v.device.TemplateVersion() != v.version {
 		// The fleet changed after the person said yes to an older version.
 		return "update waits", "a person has this desktop", c.Fleets.SetLabels(ctx, name, map[string]string{DeviceUpdates: "off"})
 	}
@@ -418,10 +438,13 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		if v.ours() && !v.Stopped {
 			return "failed", "", c.Cluster.Stop(ctx, v.Name)
 		}
+		if v.persons() && v.Lease.Ready != "" {
+			return "failed", "", c.Cluster.Offer(ctx, v.VM, "", time.Time{}) // nobody should want it
+		}
 		return "failed", "version " + v.version + ": change the fleet to go on", nil
 	case v.device.TemplateVersion() == v.version:
 		if v.Lease != nil && v.Lease.Ready != "" && v.device.Runs(v.version) {
-			return "up to date", "", c.Cluster.Offer(ctx, v.VM, "")
+			return "up to date", "", c.Cluster.Offer(ctx, v.VM, "", time.Time{})
 		}
 		if !v.ours() {
 			return "up to date", "", nil
@@ -437,21 +460,17 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 	case c.Drain && v.taken():
 		// Nobody will be there to hear a yes.
 		if v.Lease != nil && v.Lease.Ready != "" {
-			return "update waits", "", c.Cluster.Offer(ctx, v.VM, "")
+			return "update waits", "", c.Cluster.Offer(ctx, v.VM, "", time.Time{})
 		}
 		return "update waits", "the controller is being removed", nil
 	case c.Drain && v.ours() && !v.device.Pending() && v.device.Metadata.Owner == "":
 		return c.giveBack(ctx, v, "update waits") // its update has not begun
 	case v.away() && broken[v.Pool] == "":
 		return c.borrow(ctx, v, busy)
+	case v.said(v.version):
+		return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
 	case v.taken():
-		if v.said(v.version) {
-			return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
-		}
-		if v.Lease != nil && v.Lease.Ready != v.version && broken[v.Pool] == "" {
-			return "update waits", "a person has this desktop", c.Cluster.Offer(ctx, v.VM, v.version)
-		}
-		return "update waits", "a person has this desktop", nil
+		return c.wait(ctx, v, broken[v.Pool])
 	case !v.ours() && v.device.Pending():
 		// It restarts at some point after its next start. The person who said yes
 		// to that has left, so it does not wait for its turn.
@@ -472,6 +491,37 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		return "starting", "to update", c.Cluster.Start(ctx, v.Name)
 	}
 	return "updating", "to version " + v.version, c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
+}
+
+// wait tells the person that an update waits for them, and since when it did so
+// for too long. broken is a desktop of the pool that failed with the version.
+func (c *Controller) wait(ctx context.Context, v view, broken string) (string, string, error) {
+	const state, why = "update waits", "a person has this desktop"
+	switch {
+	case !v.persons():
+		return state, why, nil // assigned without a Lease, so there is no place to say it
+	case broken != "":
+		if v.Lease.Ready != "" {
+			return state, broken + " failed with this version", c.Cluster.Offer(ctx, v.VM, "", time.Time{})
+		}
+		return state, broken + " failed with this version", nil
+	}
+	by := v.by(c.Now())
+	switch {
+	case v.Lease.Ready != v.version || !v.Lease.By.Equal(by):
+		return state, why, c.Cluster.Offer(ctx, v.VM, v.version, by)
+	case by.IsZero():
+		return state, why, nil
+	case !v.due(c.Now()):
+		return state, why + ", until " + by.Format("2006-01-02 15:04 MST") + " at the latest", nil
+	case v.first != "":
+		return state, "for " + v.first + " to try the version", nil
+	case c.forced[v.Pool] >= max(c.Parallel, 1):
+		return state, "for its turn", nil // they have the same time, and need not all begin at once
+	}
+	c.forced[v.Pool]++
+	return "updating", "because it waited for its person until " + by.Format("2006-01-02 15:04 MST"),
+		c.Fleets.SetLabels(ctx, v.device.Metadata.Name, map[string]string{DeviceUpdates: "on", DeviceFailed: ""})
 }
 
 // giveBack stops the desktop, as Corral does at the end of a claim, and then
