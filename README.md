@@ -74,6 +74,7 @@ and stops it. After that you only change the fleet.
 | `corral bootc-vdi update-now DESKTOP` | Updates a desktop although a person has it. It restarts |
 | `corral bootc-vdi limit POOL 7d` | Updates of the pool wait for a person for 7 days at most. `none` takes the limit away |
 | `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
+| `corral bootc-vdi scan IMAGE` | Looks for [known vulnerabilities](#known-vulnerabilities-in-an-image) before a fleet gets the image |
 | `corral bootc-vdi clean` | Removes the devices of deleted desktops from Flight Control |
 | `corral bootc-vdi uninstall` | Takes the controller and its rights away |
 
@@ -142,6 +143,42 @@ corral bootc-vdi follow kiosk --fleet kiosk --every 5m
   `latest` has moved.
 - Corral does not delete the old template, so you can go back. Delete it when you do
   not need it.
+
+### Known vulnerabilities in an image
+
+```sh
+corral bootc-vdi scan registry.example.com/desktop:v2 --fleet office
+```
+
+It fails if the new image has a serious vulnerability with a fix that the image of the
+fleet does not have. Nearly every image has some, so only what is new counts. Without
+`--fleet` or `--than IMAGE`, all of them count.
+
+- Run it as a check on the change of the fleet in Git. It never changes a fleet, and
+  does not stop someone who changes the fleet without it.
+- It needs the [Grype](https://github.com/anchore/grype) command, and scans two images,
+  which takes some minutes.
+- It prints the image by its digest. Use that name in the fleet, because a tag can name
+  another image tomorrow.
+- `--limit` is `high`, unless you give another one. A vulnerability that is used in
+  attacks counts whatever its severity is. Ones without a fix only show as a number.
+- `--allow 'CVE-2026-1=we do not use it'` lets one through. A reason is needed.
+- **If the scanner has no data for the system in the image, the scan fails.** Grype
+  itself ends well then, and finds nothing in the packages of the system. New releases
+  of Fedora can be like this. `--allow 'no-data=why'` goes on all the same.
+- For the image that people have now, run it each day with `--report FILE`. The file has
+  all findings with a fix, the digest, the time, and the age of the data.
+
+What it misses, tried in December 2026 on bootc images:
+
+- **CentOS Stream and AlmaLinux:** Grype takes the data of RHEL for both. Each had more
+  than 1400 serious entries without a fix, most of them for the kernel. They do not count.
+- **Fedora:** Grype had data for 43, and almost none of it for packages other than the
+  kernel. It had none for 45, which Bluefin uses.
+- What people install in their home folder, and Windows desktops.
+
+[Trivy](https://trivy.dev) did not see which system is in any of the five images that we
+tried, so it checked none of their system packages, and still ended well.
 
 ### The credential of a pool ends
 

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Tries `corral bootc-vdi scan` with the real scanner. Needs docker and grype.
+# Usage: scan-test.sh PLUGIN
+set -euo pipefail
+plugin=$1
+dir=$(mktemp -d)
+registry=$(docker run -d -p 127.0.0.1::5000 registry:3)
+trap 'docker rm -f "$registry" >/dev/null; rm -rf "$dir"' EXIT
+desk="localhost:$(docker port "$registry" 5000 | head -1 | sed 's/.*://')/desk"
+
+# An image with one Python package, on a system that the scanner knows.
+image() { # TAG VERSION
+  local at="$dir/$1/usr/lib/python3/site-packages/pillow-$2.dist-info"
+  mkdir -p "$at" "$dir/$1/etc"
+  printf 'NAME="CentOS Stream"\nID="centos"\nID_LIKE="rhel fedora"\nVERSION_ID="9"\n' > "$dir/$1/etc/os-release"
+  printf 'Metadata-Version: 2.1\nName: pillow\nVersion: %s\n' "$2" > "$at/METADATA"
+  printf 'FROM scratch\nCOPY . /\n' | docker build -q -t "$desk:$1" -f - "$dir/$1" >/dev/null
+  docker push -q "$desk:$1" >/dev/null
+}
+
+passes() { # NAME ARGS...
+  local name=$1; shift
+  "$plugin" scan "$@" > "$dir/out" 2>&1 || { cat "$dir/out"; echo "FAIL - $name: it stopped the image"; exit 1; }
+  echo "ok - $name"
+}
+stops() { # NAME TEXT ARGS...
+  local name=$1 text=$2; shift 2
+  if "$plugin" scan "$@" > "$dir/out" 2>&1; then cat "$dir/out"; echo "FAIL - $name: it let the image through"; exit 1; fi
+  grep -qF -- "$text" "$dir/out" || { cat "$dir/out"; echo "FAIL - $name: no '$text'"; exit 1; }
+  echo "ok - $name"
+}
+
+image old 9.0.0      # many known vulnerabilities
+image good 99.0.0    # none
+stops "a vulnerable package stops an image" "pillow" "$desk:old" --than "$desk:good"
+passes "the next image, without it, goes through" "$desk:good" --than "$desk:old"
+passes "what people have today already does not stop one" "$desk:old" --than "$desk:old"
+passes "the result names the digest" "$desk:good" --report "$dir/report.json"
+jq -e '.known and (.image | test("/desk@sha256:[0-9a-f]{64}$")) and .data != "" and .scanned != ""' "$dir/report.json" >/dev/null ||
+  { cat "$dir/report.json"; echo "FAIL - the report"; exit 1; }
+
+# Real ones. Few have no vulnerability at all, so each is compared with itself.
+for real in quay.io/centos-bootc/centos-bootc:stream10 quay.io/almalinuxorg/almalinux-bootc:10; do
+  passes "the scanner knows $real" "$real" --than "$real"
+  head -4 "$dir/out"
+done
+# Fedora has no list of vulnerabilities that the scanner reads for each release.
+"$plugin" scan quay.io/fedora/fedora-bootc:43 --allow no-data=try --report "$dir/fedora.json" > "$dir/out" 2>&1 || true
+head -8 "$dir/out"
+jq -c '{system, known, ended, unfixed, types: (.findings | group_by(.type) | map({(.[0].type): length}) | add)}' "$dir/fedora.json"
+
+# A release that nobody has data for.
+mkdir -p "$dir/new/etc"
+printf 'NAME="Fedora Linux"\nID="fedora"\nVERSION_ID="99"\n' > "$dir/new/etc/os-release"
+printf 'FROM scratch\nCOPY . /\n' | docker build -q -t "$desk:new" -f - "$dir/new" >/dev/null
+docker push -q "$desk:new" >/dev/null
+stops "a system without data does not count as good" "no data for the packages of the system" "$desk:new"
+passes "with a reason, it goes through" "$desk:new" --allow "no-data=a test"
