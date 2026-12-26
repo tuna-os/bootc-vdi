@@ -20,7 +20,7 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-e4ba7a6b8e2de4abb38d5b9b5bc3e1a22ba290d5}
+CORRAL_COMMIT=${CORRAL_COMMIT:-4d46732024860b7ed80ec5b4372a14402f0579dc}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -559,8 +559,11 @@ fresh() {
   [ "$(kubectl -n "$NS" get vm "$used" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "Cleo's desktop was made again while in use"
   if grep -q "no-such-version" <<<"$(desks status 2>&1 >/dev/null)"; then fail "status still says that a build failed"; fi
   ok "the free desktop has the new image, and Cleo's stays as it is"
-  vdi unassign "$used"
-  until_ok 600 "Cleo's desktop has it for the next session" is_from "$used" "$new"
+  # A release waits two minutes for the copy of the disk. This storage can need more,
+  # and then Corral says to try again.
+  until_ok 900 "Cleo leaves" vdi unassign "$used"
+  is_from "$used" "$new" || fail "Cleo's desktop is from $(made_from "$used")"
+  ok "Cleo's desktop has the new image for the next session"
   uid=$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')
   follow
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the desktop was made again for nothing"
