@@ -491,13 +491,13 @@ test_all() {
   say "The last day of an update"
   desks limit "$POOL" 7d
   boot=$(boot_of "$other")
-  fleet v2 /etc/corral-last-day
+  fleet v1 # another image needs a restart; a file alone does not
   until_ok 60 "Ana gets seven days" waits_until "$other" 6.9 7
-  until_ok 900 "the free desktop updates first" good "$broken" v2
+  until_ok 900 "the free desktop updates first" good "$broken" v1
   waits_until "$other" 6.9 7 || fail "Ana's date moved"
   [ "$(boot_of "$other")" = "$boot" ] || fail "Ana's desktop restarted before its last day"
   kubectl -n "$NS" annotate --overwrite lease "corral-vdi-$other" "corral.dev/vdi-update-by=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  until_ok 900 "after them, Ana's desktop updates without a yes" good "$other" v2
+  until_ok 900 "after them, Ana's desktop updates without a yes" good "$other" v1
   [ "$(boot_of "$other")" != "$boot" ] || fail "Ana's desktop did not restart"
   held_by "$other" ana || fail "Ana lost the desktop"
   until_ok 60 "no date is left" waits_until "$other" none
