@@ -184,15 +184,18 @@ These do not join. Corral makes them from the image that the fleet has now. When
 the fleet's image changes, Corral builds the new disk first, and the next
 session starts from it. An update then takes no time that anyone sees.
 
+`corral bootc-vdi follow` does this, with the account of the person or pipeline that
+runs it. Who may build images in the namespace of the desktops can run any program in
+there, so the controller does not get that right.
+
 | | Own desktop | Fresh desktop |
 |---|---|---|
-| Joins Flight Control | Yes, each VM | No, Corral reads the fleet's image |
+| Joins Flight Control | Yes, each VM | No, `follow` reads the fleet's image |
 | Update | In the VM, when it is free | The next session |
 | Files of the person | On the VM's own disk | On a home disk of the person |
 | Good for | Developers, office work | Classes, call centres, guests |
 
-A home disk that moves with the person does not exist in Corral yet. Fresh
-desktops need it to be useful for more than guests.
+Corral gives such a pool home disks with `corral vdi pool create --ephemeral --home-size 20Gi`.
 
 ## How it looks for an admin
 
@@ -235,7 +238,7 @@ because any browser works today.
 3. **Join.** The credential, the approval by UUID, and `status`, also in
    Corral's dashboard. Built.
 4. **Updates that wait for people.** Built, with a button in Corral.
-5. **Fresh desktops** from the fleet's image, then home disks.
+5. **Fresh desktops** from the fleet's image, with home disks. Built.
 6. **The computers on the desks.**
 
 The screen matters for all of them. Corral's

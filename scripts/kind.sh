@@ -6,6 +6,7 @@
 #   scripts/kind.sh image   # a bootc desktop image with the agent
 #   scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
 #   scripts/kind.sh test    # people come and go while the image changes
+#   scripts/kind.sh fresh   # a pool with a new desktop for each session
 #   scripts/kind.sh down    # delete the cluster and the registry
 #
 # Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, node, and podman
@@ -19,7 +20,7 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-5207c6c4ddd0b222ed8530985c6e27e50e3715a1}
+CORRAL_COMMIT=${CORRAL_COMMIT:-2fbfeb5166b26b459b831abd623987ac54ac2d68}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -523,6 +524,52 @@ test_all() {
   ok "the controller and its rights are gone, and Ana still works"
 }
 
+# made_from VM: the template that the desktop's disk came from.
+made_from() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-made-from}'; }
+is_from() { [ "$(made_from "$1")" = "$2" ]; }
+template_image() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.corral\.bootc/image}'; }
+follow() { CORRAL_REGISTRY_MIRROR=$(registry) desks follow "$POOL" --fleet "$FLEET"; }
+
+# A pool that makes a new desktop for each session has no agent and no controller.
+fresh() {
+  local POOL=fresh FLEET=fresh used free uid new
+  say "A pool with a new desktop for each session"
+  fleet v1
+  CORRAL_REGISTRY_MIRROR=$(registry) vdi pool create "$POOL" --image "$IMAGE:v1" --size 2 --ephemeral \
+    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")"
+  follow
+  is_from fresh-1 fresh-golden || fail "a desktop is from $(made_from fresh-1)"
+  vdi assign "$POOL" cleo
+  used=$(kubectl -n "$NS" get vm -l "corral.dev/vdi-pool=$POOL" -o json | jq -r '.items[] | select(.metadata.annotations["corral.dev/vdi-assigned-to"] == "cleo").metadata.name')
+  [ -n "$used" ] || fail "Cleo did not get a desktop"
+  free=$(members | grep -vx "$used")
+  uid=$(kubectl -n "$NS" get vm "$used" -o jsonpath='{.metadata.uid}')
+
+  fleet no-such-version
+  if follow; then fail "an image that does not exist was built"; fi
+  is_from "$free" fresh-golden || fail "the pool changed after a build that failed"
+  grep -q "no-such-version" <<<"$(desks status 2>&1 >/dev/null)" || fail "status does not say that the build failed"
+  ok "a build that fails changes nothing, and status says so"
+
+  fleet v2
+  follow
+  new=$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-golden}')
+  [ "$(template_image "$new")" = "$IMAGE:v2" ] || fail "the template $new has $(template_image "$new")"
+  is_from "$free" "$new" || fail "the free desktop is from $(made_from "$free")"
+  [ "$(kubectl -n "$NS" get vm "$used" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "Cleo's desktop was made again while in use"
+  if grep -q "no-such-version" <<<"$(desks status 2>&1 >/dev/null)"; then fail "status still says that a build failed"; fi
+  ok "the free desktop has the new image, and Cleo's stays as it is"
+  # A release waits two minutes for the copy of the disk. This storage can need more,
+  # and then Corral says to try again.
+  until_ok 900 "Cleo leaves" vdi unassign "$used"
+  is_from "$used" "$new" || fail "Cleo's desktop is from $(made_from "$used")"
+  ok "Cleo's desktop has the new image for the next session"
+  uid=$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')
+  follow
+  [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the desktop was made again for nothing"
+  ok "nothing happens until the fleet changes again"
+}
+
 down() {
   kind delete cluster --name "$CLUSTER"
   docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
@@ -534,6 +581,7 @@ case ${1:-} in
   image) image ;;
   pool) pool ;;
   test) test_all ;;
+  fresh) fresh ;;
   down) down ;;
-  *) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

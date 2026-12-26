@@ -373,3 +373,42 @@ func TestNewCredentialAtNextStart(t *testing.T) {
 		t.Error("changed a desktop that has joined")
 	}
 }
+
+func TestSessions(t *testing.T) {
+	c := clusterOf(t, `
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: p-1
+  namespace: desks
+  labels: {corral.dev/vdi-pool: p, corral.dev/vdi-mode: ephemeral}
+  annotations: {corral.dev/vdi-golden: p-golden-2, corral.dev/vdi-made-from: p-golden, corral.dev/vdi-assigned-to: ana}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: p-golden
+  namespace: desks
+  annotations: {corral.bootc/image: "img:1"}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: q-1
+  namespace: desks
+  labels: {corral.dev/vdi-pool: q}
+`)
+	desktops, templates, err := c.Sessions(t.Context(), "p")
+	if err != nil || len(desktops) != 1 || desktops[0] != (desk.Session{VM: "p-1", Golden: "p-golden-2", MadeFrom: "p-golden", Ephemeral: true, Taken: true}) ||
+		len(templates) != 1 || templates[0] != (desk.Template{VM: "p-golden", Image: "img:1"}) {
+		t.Fatalf("%+v %+v %v", desktops, templates, err)
+	}
+	for _, reason := range []string{"no space", ""} {
+		if err := c.NoNewImage(t.Context(), "p-golden", reason); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := c.WithoutNewImage(t.Context()); err != nil || got["p-golden"] != reason {
+			t.Errorf("%q: %v %v", reason, got, err)
+		}
+	}
+}

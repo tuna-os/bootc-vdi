@@ -13,8 +13,7 @@ import (
 
 func cleanCmd(o *options) *cobra.Command {
 	var yes bool
-	var file string
-	var fc flightctl.Config
+	var account account
 	c := &cobra.Command{
 		Use: "clean", Args: cobra.NoArgs,
 		Short: "Remove the devices of deleted desktops from Flight Control",
@@ -44,19 +43,9 @@ whether the VM is gone.`,
 				say("Flight Control has no devices of deleted desktops.")
 				return nil
 			}
-			if fc.Server == "" && fc.TokenFile == "" {
-				if file == "" {
-					if file, err = flightctl.SignInFile(); err != nil {
-						return err
-					}
-				}
-				ca := fc.CAFile
-				if fc, err = flightctl.SignIn(file, time.Now()); err != nil {
-					return err
-				}
-				if ca != "" {
-					fc.CAFile = ca
-				}
+			fc, err := account.config()
+			if err != nil {
+				return err
 			}
 			admin, err := flightctl.New(fc)
 			if err != nil {
@@ -85,13 +74,7 @@ whether the VM is gone.`,
 			return nil
 		},
 	}
-	f := c.Flags()
-	f.BoolVar(&yes, "yes", false, "Do not ask")
-	f.StringVar(&file, "flightctl-config", "", "Sign-in of the flightctl command (default: where flightctl login puts it)")
-	f.StringVar(&fc.Server, "server", "", "Address of Flight Control, instead of the sign-in")
-	f.StringVar(&fc.TokenFile, "token-file", "", "File with your token for it")
-	f.StringVar(&fc.CAFile, "ca-file", "", "Its CA certificate")
-	c.MarkFlagsRequiredTogether("server", "token-file")
-	c.MarkFlagsMutuallyExclusive("server", "flightctl-config")
+	c.Flags().BoolVar(&yes, "yes", false, "Do not ask")
+	account.flags(c)
 	return c
 }
