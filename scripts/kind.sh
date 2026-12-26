@@ -19,7 +19,7 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-599175c00580c411c8b8ba16a33fb8e3b6378cd5}
+CORRAL_COMMIT=${CORRAL_COMMIT:-5207c6c4ddd0b222ed8530985c6e27e50e3715a1}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -310,7 +310,8 @@ waits_until() {
   kubectl -n "$NS" get lease "corral-vdi-$1" -o json | jq -e --arg from "$2" --arg to "${3:-}" '
     .metadata.annotations["corral.dev/vdi-update-by"] as $by |
     if $from == "none" then $by == null
-    else $by != null and (($by | fromdate) - now) / 86400 as $left | $left > ($from | tonumber) and $left <= ($to | tonumber) end'
+    elif $by == null then false
+    else ((($by | fromdate) - now) / 86400) as $left | $left > ($from | tonumber) and $left <= ($to | tonumber) end'
 }
 # left_over DEVICE: status says that its desktop was deleted. gone: it does not.
 left_over() { desks status --json | jq -e --arg d "$1" '.gone // [] | any(.device == $d)'; }
