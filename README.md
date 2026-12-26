@@ -202,6 +202,11 @@ VM, and it stops if it cannot tell.
 removes it and its rights. Desktops, claims and devices stay. A desktop whose
 last update failed stays reserved, and the command says how to give it back.
 
+## The computer on the desk
+
+Any browser works. [client](client/README.md) is a bootc image for a PC that only shows
+desktops: it starts, a person signs in, and it forgets them afterwards.
+
 ## Try it on one machine
 
 ```sh

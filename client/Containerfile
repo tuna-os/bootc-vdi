@@ -1,0 +1,22 @@
+# The system of a computer on a desk: it starts, a person signs in to Corral in a
+# browser that fills the screen, and their desktop is there. See README.md here.
+FROM quay.io/centos-bootc/centos-bootc:stream10
+ARG FLIGHTCTL_VERSION=1.4.2
+RUN dnf -y install epel-release && dnf -y config-manager --set-enabled crb && \
+    dnf -y config-manager --add-repo https://rpm.flightctl.io/flightctl-epel.repo && \
+    dnf -y install --setopt=install_weak_deps=False \
+      gdm gnome-kiosk gnome-kiosk-script-session chromium mesa-dri-drivers \
+      pipewire pipewire-pulseaudio wireplumber alsa-ucm NetworkManager-wifi \
+      google-noto-sans-vf-fonts google-noto-sans-mono-vf-fonts \
+      "flightctl-agent-$FLIGHTCTL_VERSION" && \
+    dnf -y clean all && rm -rf /var/log/dnf* /var/lib/dnf /var/cache/*
+COPY rootfs /
+# The person at the desk works as this user, who has no password and no files. The
+# kiosk is the only session that is left, so nothing can open a whole desktop here.
+RUN useradd --home-dir /run/corral-client --no-create-home --shell /bin/bash desk && \
+    chmod 0755 /usr/bin/corral-client && \
+    find /usr/share/wayland-sessions /usr/share/xsessions -name '*.desktop' ! -name gnome-kiosk-script-wayland.desktop -delete && \
+    rm -f /etc/xdg/autostart/*.desktop && \
+    systemctl set-default graphical.target && \
+    systemctl enable gdm.service flightctl-agent.service
+RUN bootc container lint

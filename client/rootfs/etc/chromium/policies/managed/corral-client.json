@@ -1,0 +1,16 @@
+{
+  "AllowFileSelectionDialogs": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BackgroundModeEnabled": false,
+  "BrowserSignin": 0,
+  "DefaultBrowserSettingEnabled": false,
+  "DeveloperToolsAvailability": 2,
+  "DownloadRestrictions": 3,
+  "MetricsReportingEnabled": false,
+  "PasswordManagerEnabled": false,
+  "SyncDisabled": true,
+  "TranslateEnabled": false,
+  "URLBlocklist": ["file://*", "chrome://*", "view-source:*"],
+  "URLAllowlist": ["file:///usr/share/corral-client/setup.html"]
+}

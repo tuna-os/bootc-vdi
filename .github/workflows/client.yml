@@ -1,0 +1,48 @@
+name: client
+
+# The image of the computer on a desk, in a VM.
+
+on:
+  push:
+    paths: &paths
+      - .github/workflows/client.yml
+      - client/**
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: "41 4 * * 2" # its packages change
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman qemu-system-x86 imagemagick
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo chmod 666 /dev/kvm
+      - run: sudo podman build -t localhost/corral-client client
+      - run: client/test.sh localhost/corral-client
+        env:
+          SHOTS: ${{ runner.temp }}/shots
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: screen
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore

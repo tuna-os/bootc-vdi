@@ -223,9 +223,10 @@ of the first as left over.
 ## The computers on the desks
 
 The computer that shows the desktop can also be a bootc image in a fleet: it
-starts, a person signs in, and their desktop is there. Corral's GNOME app is most
-of such an image. Then one system keeps both ends up to date. This comes last,
-because any browser works today.
+starts, a person signs in, and their desktop is there. Then one system keeps both
+ends up to date. [client](../client/README.md) is that image. It shows Corral in a
+browser and not in Corral's GNOME app: the app connects with a token of the server,
+and the broker gives a desktop to persons only.
 
 ## Steps
 
@@ -239,7 +240,8 @@ because any browser works today.
    Corral's dashboard. Built.
 4. **Updates that wait for people.** Built, with a button in Corral.
 5. **Fresh desktops** from the fleet's image, with home disks. Built.
-6. **The computers on the desks.**
+6. **The computers on the desks.** The [image](../client/README.md) starts and shows
+   the page in a VM. It has not run on a real PC or updated with a fleet yet.
 
 The screen matters for all of them. Corral's
 [integrated display](https://github.com/tuna-os/corral/blob/main/display/README.md) is a prototype. One-click connect
