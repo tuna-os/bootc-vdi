@@ -1,0 +1,51 @@
+name: scan
+
+# The scan of desktop images, with the real scanner and its data of today.
+
+on:
+  push:
+    paths: &paths
+      - .github/workflows/scan.yml
+      - scripts/scan-test.sh
+      - "**/scan*.go"
+      - internal/scan/**
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      GRYPE: 0.124.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Get grype
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          at="https://github.com/anchore/grype/releases/download/v$GRYPE"
+          file="grype_${GRYPE}_linux_amd64.tar.gz"
+          curl -fsSLO "$at/$file"
+          curl -fsSL "$at/grype_${GRYPE}_checksums.txt" | grep " $file\$" | sha256sum -c -
+          tar -xzf "$file" grype
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: go build -o "$RUNNER_TEMP/bin/corral-bootc-vdi" ./cmd/corral-bootc-vdi
+      - run: scripts/scan-test.sh "$RUNNER_TEMP/bin/corral-bootc-vdi"

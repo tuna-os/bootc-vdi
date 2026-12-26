@@ -1,0 +1,163 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/spf13/cobra"
+
+	"github.com/tuna-os/bootc-vdi/internal/flightctl"
+	"github.com/tuna-os/bootc-vdi/internal/scan"
+)
+
+func runGrype(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "grype", args...)
+	var out, errs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, errors.New("scan needs the grype command: https://github.com/anchore/grype")
+	}
+	if err != nil {
+		err = fmt.Errorf("%w\n%s", err, strings.TrimSpace(errs.String()))
+	}
+	return out.Bytes(), err
+}
+
+// scanner decides whether an image may go to people.
+type scanner struct {
+	grype  scan.Grype
+	out    io.Writer
+	limit  string
+	allow  map[string]string
+	report string
+}
+
+func (s scanner) check(ctx context.Context, image, than string) error {
+	say := func(format string, args ...any) { fmt.Fprintf(s.out, format+"\n", args...) } //nolint:errcheck // a terminal
+	next, err := s.grype.Image(ctx, image)
+	if err != nil {
+		return err
+	}
+	if s.report != "" {
+		data, err := json.MarshalIndent(next, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(s.report, append(data, '\n'), 0o600); err != nil {
+			return err
+		}
+	}
+	say("%s\nSystem %s, scanned %s with data from %s", next.Image, next.System, next.Scanned, next.Data)
+	for _, id := range slices.Sorted(maps.Keys(s.allow)) {
+		say("Allowed: %s, because %s", id, s.allow[id])
+	}
+	if !next.Known {
+		say("Grype does not know this system: %s", next.Why)
+	}
+	if !next.Known && s.allow[scan.NoData] == "" {
+		return fmt.Errorf("%w: it could find nothing in %q, which does not mean that nothing is there. To go on all the same: --allow '%s=why'", scan.ErrNoData, next.System, scan.NoData)
+	}
+	if next.Ended {
+		say("WARNING: %s gets no updates any more, so new vulnerabilities in it can be missing here", next.System)
+	}
+	var now *scan.Report
+	if than != "" {
+		r, err := s.grype.Image(ctx, than)
+		if err != nil {
+			return err
+		}
+		if !r.Known && next.Known {
+			say("Grype has no data for the system of %s, so all that is in the new image counts as new", r.Image)
+		}
+		now = &r
+	}
+	worse := scan.Worse(next, now, s.limit, s.allow)
+	if next.Unfixed > 0 {
+		say("%d serious ones have no fix yet, and do not count", next.Unfixed)
+	}
+	if len(worse) == 0 {
+		say("Good: nothing that reaches %q and has a fix%s. In the fleet, use the name with the digest", s.limit, map[bool]string{true: " is new"}[now != nil])
+		return nil
+	}
+	w := tabwriter.NewWriter(s.out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tSEVERITY\tPACKAGE\tVERSION\tFIXED IN\tFILE") //nolint:errcheck // Flush reports it
+	for _, f := range worse {
+		severity := f.Severity
+		if f.Exploited {
+			severity += ", used in attacks"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", f.ID, severity, f.Package, f.Version, f.Fix, f.Path) //nolint:errcheck // Flush reports it
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return fmt.Errorf("%s has %d vulnerabilities that reach %q and have a fix%s. To let one through: --allow 'ID=why'",
+		image, len(worse), s.limit, map[bool]string{true: ", and are not in " + than}[now != nil])
+}
+
+func scanCmd() *cobra.Command {
+	var than, fleet, limit, report string
+	var allow []string
+	var account account
+	c := &cobra.Command{
+		Use: "scan IMAGE", Args: cobra.ExactArgs(1),
+		Short: "Look for known vulnerabilities in an image before a fleet gets it",
+		Long: `Look for known vulnerabilities in an image before a fleet gets it.
+
+It fails if the image has a serious vulnerability with a fix that the image of today
+does not have: give that one with --than, or the fleet that runs it with --fleet.
+Without both, each serious one with a fix counts, and nearly every image has some.
+
+One that is used in attacks counts whatever its severity is. It also fails if the
+scanner has no data for the system in the image, because then it finds nothing.
+
+It needs the grype command, and only reads. It runs well as a check on the change of
+the fleet in Git. What people install in their home folder is not in the image.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !slices.Contains(scan.Severities, limit) {
+				return fmt.Errorf("--limit must be one of %s", strings.Join(scan.Severities, ", "))
+			}
+			allowed, err := scan.Allowed(allow)
+			if err != nil {
+				return err
+			}
+			if fleet != "" {
+				fc, err := account.config()
+				if err != nil {
+					return err
+				}
+				fleets, err := flightctl.New(fc)
+				if err != nil {
+					return err
+				}
+				if than, err = fleets.FleetImage(cmd.Context(), fleet); err != nil {
+					return err
+				}
+				if than == "" {
+					return fmt.Errorf("fleet %s has no image", fleet)
+				}
+			}
+			return scanner{grype: runGrype, out: cmd.OutOrStdout(), limit: limit, allow: allowed, report: report}.check(cmd.Context(), args[0], than)
+		},
+	}
+	f := c.Flags()
+	f.StringVar(&than, "than", "", "Image that people have today")
+	f.StringVar(&fleet, "fleet", "", "Fleet whose image people have today")
+	f.StringVar(&limit, "limit", "high", "Least severity that counts: "+strings.Join(scan.Severities, ", "))
+	f.StringArrayVar(&allow, "allow", nil, "Let one through and say why: ID=why, or "+scan.NoData+"=why for a system without data")
+	f.StringVar(&report, "report", "", "Write the result to this file, as JSON")
+	account.flags(c)
+	c.MarkFlagsMutuallyExclusive("than", "fleet")
+	return c
+}
