@@ -22,6 +22,9 @@ port=18080
 up
 image
 pool
+# Not on 127.0.0.1: corral web then takes requests only for that name, and they
+# come through the sign-in under the name that the desk PC uses.
+DASHBOARD=0.0.0.0:18006
 dashboard
 
 say "Sign-in in front of Corral"
@@ -29,7 +32,7 @@ mkdir -p "$work/www"
 cp "$here/signin.html" "$work/www/signin.html"
 chmod 755 "$work" "$work/www"
 chmod 644 "$work/www/signin.html"
-sed -e "s|@WWW@|$work/www|g" -e "s|@PORT@|$port|g" -e "s|@DASHBOARD@|$DASHBOARD|g" \
+sed -e "s|@WWW@|$work/www|g" -e "s|@PORT@|$port|g" -e "s|@DASHBOARD@|127.0.0.1:${DASHBOARD##*:}|g" \
   -e "s|@WORK@|$work|g" "$here/nginx.conf" >"$work/nginx.conf"
 sudo nginx -c "$work/nginx.conf"
 until_ok 30 "the sign-in page answers" curl -fsS -o /dev/null "http://127.0.0.1:$port/signin"

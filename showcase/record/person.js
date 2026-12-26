@@ -53,6 +53,7 @@ async function signIn(page) {
 async function main() {
   let page = await desk();
   await page.locator('input[name=who]').waitFor();
+  await sleep(6);
   mark('The desk PC asks who is there');
   await signIn(page);
   await sleep(5);
