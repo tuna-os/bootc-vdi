@@ -73,6 +73,7 @@ and stops it. After that you only change the fleet.
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi update-now DESKTOP` | Updates a desktop although a person has it. It restarts |
 | `corral bootc-vdi limit POOL 7d` | Updates of the pool wait for a person for 7 days at most. `none` takes the limit away |
+| `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
 | `corral bootc-vdi clean` | Removes the devices of deleted desktops from Flight Control |
 | `corral bootc-vdi uninstall` | Takes the controller and its rights away |
 
@@ -119,6 +120,28 @@ pool has a limit unless you set one.
 
 This needs a Corral that is newer than 0.10.0. An older one shows no date, and
 removes it from the claim, so nothing is forced.
+
+### A new desktop for each session
+
+The desktops of a pool made with `--ephemeral` live for hours, so they do not join
+Flight Control. They get the image of a fleet another way:
+
+```sh
+corral bootc-vdi follow kiosk --fleet kiosk --every 5m
+```
+
+- When the fleet has another image, Corral builds a new template from it. Then it
+  makes the free desktops again. One that a person uses changes when they leave.
+- If the build fails, the pool keeps its image and `corral bootc-vdi status` says why.
+  `follow` tries that image again after an hour, and another one at once.
+- Without `--every` it looks once. That is good for the pipeline that changes the fleet.
+- It runs with your accounts in Kubernetes and in Flight Control, until you stop it. The
+  controller does not do this: it has no right to build images or make VMs.
+- Only the image counts. Other settings of the fleet do not reach these desktops.
+- Give each image a tag or a digest of its own. `follow` does not see that a tag such as
+  `latest` has moved.
+- Corral does not delete the old template, so you can go back. Delete it when you do
+  not need it.
 
 ### The credential of a pool ends
 

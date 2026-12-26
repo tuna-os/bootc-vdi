@@ -59,6 +59,8 @@ jobs:
         run: scripts/kind.sh pool
       - name: People come and go while the image changes
         run: scripts/kind.sh test
+      - name: A pool with a new desktop for each session
+        run: scripts/kind.sh fresh
       - name: Keep the pictures of the dashboard
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

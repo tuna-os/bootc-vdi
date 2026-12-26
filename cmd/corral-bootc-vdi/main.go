@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +34,7 @@ func metadata() map[string]any {
 		"api": "corral.plugin/v1", "name": "bootc-vdi", "version": version,
 		"description":       "Desktops join Flight Control, and update while nobody uses them",
 		"capabilities":      []string{"cli-command"},
-		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits, and restart a desktop in use after a limit that you set", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "delete the devices of deleted VMs with your own account, when you ask for it"},
+		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits, and restart a desktop in use after a limit that you set", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "have Corral build a pool's template from the image of a fleet with your own account, when you ask for it", "delete the devices of deleted VMs with your own account, when you ask for it"},
 		"supportedBackends": []string{"kubevirt"},
 		"ui": map[string]any{
 			"widgets":  []map[string]string{{"id": "pools", "title": "Desktop updates", "icon": "desktop", "command": "ui pools", "refresh": "30s"}},
@@ -65,7 +67,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), cleanCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), followCmd(o), cleanCmd(o), uiCmd(o))
 	return c
 }
 
@@ -198,12 +200,29 @@ func (o *options) report(ctx context.Context) (kube.Status, error) {
 	return s, nil
 }
 
+// noNewImages warns of pools that could not follow their fleet. Who may see the
+// status may not always see the VMs.
+func (o *options) noNewImages(ctx context.Context) {
+	cluster, err := o.connect()
+	var failed map[string]string
+	if err == nil {
+		failed, err = cluster.WithoutNewImage(ctx)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Warning: nobody knows whether a pool waits for a new image:", err)
+	}
+	for _, template := range slices.Sorted(maps.Keys(failed)) {
+		fmt.Fprintf(os.Stderr, "Warning: template %s stays in use. %s\n", template, failed[template])
+	}
+}
+
 func statusCmd(o *options) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use: "status", Args: cobra.NoArgs,
 		Short: "Show the desktops, their image and what they wait for",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			o.noNewImages(cmd.Context()) // also without a controller
 			s, err := o.report(cmd.Context())
 			if err != nil {
 				return err

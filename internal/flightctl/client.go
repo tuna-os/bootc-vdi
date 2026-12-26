@@ -291,6 +291,23 @@ func (c *Client) FleetVersion(ctx context.Context, fleet string) (string, error)
 	return f.Metadata.Annotations[annoTemplateVersion], nil
 }
 
+// FleetImage is the image that a fleet has now. It is empty when the fleet has none.
+func (c *Client) FleetImage(ctx context.Context, fleet string) (string, error) {
+	var f struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					OS struct {
+						Image string `json:"image"`
+					} `json:"os"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	err := c.call(ctx, http.MethodGet, "/api/v1/fleets/"+url.PathEscape(fleet), "", nil, &f)
+	return f.Spec.Template.Spec.OS.Image, err
+}
+
 // Approve lets a device in with exactly these labels. The labels that the
 // device asked for are dropped.
 func (c *Client) Approve(ctx context.Context, request string, labels map[string]string) error {
