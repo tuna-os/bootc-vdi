@@ -5,7 +5,10 @@ import sys
 PAGE = b"""<!doctype html><title>Desktops</title>
 <body style="margin:0;height:100vh;background:#1c71d8"><script>
 const say = (what) => fetch('/say?' + new URLSearchParams(what), {method: 'POST'});
-say({page: 1, person: document.cookie || 'nobody', width: innerWidth, height: innerHeight, screen: screen.width + 'x' + screen.height});
+say({page: 1, person: document.cookie || 'nobody'});
+const size = () => say({size: innerWidth + 'x' + innerHeight, screen: screen.width + 'x' + screen.height});
+addEventListener('resize', size);
+size();
 document.cookie = 'person=ana; max-age=99999';
 localStorage.person = 'ana';
 addEventListener('keydown', (e) => say({key: e.key}));
