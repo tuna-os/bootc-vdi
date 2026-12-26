@@ -45,13 +45,17 @@ func TestScan(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var out bytes.Buffer
+			saved := ""
 			report := filepath.Join(t.TempDir(), "r.json")
-			err := scanner{grype: fakeGrype, out: &out, limit: "high", allow: c.allow, report: report}.check(t.Context(), c.image, c.than)
+			err := scanner{grype: fakeGrype, out: &out, limit: "high", allow: c.allow, report: report, save: func(_ context.Context, r scan.Report) error { saved = r.System; return nil }}.check(t.Context(), c.image, c.than)
 			if (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
 				t.Errorf("error %v, want %q\n%s", err, c.err, &out)
 			}
 			if data, err := os.ReadFile(report); err != nil || !strings.Contains(string(data), `"system"`) {
 				t.Errorf("the report is missing: %v", err)
+			}
+			if saved == "" {
+				t.Error("the result is not saved")
 			}
 		})
 	}

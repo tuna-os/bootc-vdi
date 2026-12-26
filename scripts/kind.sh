@@ -20,7 +20,8 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-2fbfeb5166b26b459b831abd623987ac54ac2d68}
+CORRAL_COMMIT=${CORRAL_COMMIT:-7ccbfd0fda1ca794024932e1fa0ccc90de268cac}
+GRYPE_VERSION=${GRYPE_VERSION:-0.124.0}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
 DOMAIN=fc.test
@@ -152,6 +153,14 @@ get_cli() {
   mv "$WORK/bin/flightctl.new" "$WORK/bin/flightctl"
 }
 
+get_grype() {
+  [ -x "$WORK/bin/grype" ] && return
+  local from=https://github.com/anchore/grype/releases/download/v$GRYPE_VERSION file=grype_${GRYPE_VERSION}_linux_amd64.tar.gz
+  curl -fsSL -o "$WORK/$file" "$from/$file"
+  curl -fsSL "$from/grype_${GRYPE_VERSION}_checksums.txt" | grep " $file\$" | (cd "$WORK" && sha256sum -c -)
+  tar -xzf "$WORK/$file" -C "$WORK/bin" grype
+}
+
 sign_in() {
   local token org
   kubectl -n flightctl get secret flightctl-ca-bundle -o jsonpath='{.data.ca-bundle\.crt}' | base64 -d >"$WORK/ca.crt"
@@ -177,6 +186,7 @@ up() {
   flight_control
   kubectl -n kubevirt wait kv/kubevirt --for condition=Available --timeout=10m
   get_cli
+  get_grype
   until_ok 120 "sign-in to Flight Control" sign_in
 }
 
@@ -210,6 +220,11 @@ FILE
   sudo podman build -q -t "$name:v1" "$dir"
   printf 'FROM %s:v1\nRUN echo 2 >/usr/share/corral-version\n' "$name" |
     sudo podman build -q -t "$name:v2" --pull=never -
+  # A version with an old Python package that has known vulnerabilities.
+  printf 'Metadata-Version: 2.1\nName: pillow\nVersion: 9.0.0\n' >"$dir/METADATA"
+  printf 'FROM %s:v2\nCOPY METADATA /usr/lib/python3.9/site-packages/pillow-9.0.0.dist-info/METADATA\n' "$name" >"$dir/Containerfile.holes"
+  sudo podman build -q -t "$name:holes" --pull=never -f "$dir/Containerfile.holes" "$dir"
+  sudo podman push -q --tls-verify=false "$name:holes"
   sudo podman push -q --tls-verify=false "$name:v1"
   sudo podman push -q --tls-verify=false "$name:v2"
   rm -r "$dir"
@@ -246,6 +261,15 @@ borrowed() { grep -q " bootc-vdi " <<<"$(mark_of "$1")"; }
 running() { [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.status.printableStatus}')" = Running ]; }
 unmarked() { [ -z "$(mark_of "$1")" ]; }
 theirs() { [ -z "$(mark_of "$1")" ] && off "$1"; }
+# checked IMAGE THAN: gives the fleet an image if it is not worse than the other one,
+# as a check in Git would. The registry here has no TLS.
+checked() {
+  local reg
+  reg=$(registry)/${IMAGE#*/}
+  GRYPE_REGISTRY_INSECURE_USE_HTTP=true desks scan "$reg:$1" --than "$reg:$2" --save --as "$IMAGE:$1" >"$WORK/scan.txt" 2>&1 || return 1
+  fleet "$1"
+}
+
 # start_code WHO VM: how Corral answers when a person starts the desktop now.
 start_code() {
   curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Tailscale-User-Login: $1" "http://$DASHBOARD/api/vdi/desktops/vm/$NS/$2/start"
@@ -401,7 +425,12 @@ test_all() {
   other=$(members | grep -vx "$ana")
   until_ok 300 "Ana's desktop is on" online "$ana" "$(boot_of "$ana")"
   boot=$(boot_of "$ana")
-  fleet v2
+  if checked holes v1; then cat "$WORK/scan.txt"; fail "an image with known vulnerabilities got through"; fi
+  grep -q "pillow" "$WORK/scan.txt" || { cat "$WORK/scan.txt"; fail "the scan stopped for another reason"; }
+  [ "$(flightctl get fleet "$FLEET" -o json | jq -r .spec.template.spec.os.image)" = "$IMAGE:v1" ] || fail "the fleet has another image"
+  ok "an image with known vulnerabilities does not reach the fleet"
+  checked v2 v1 || { cat "$WORK/scan.txt"; fail "the scan stopped a good image"; }
+  ok "the next image, without them, does"
   until_ok 60 "the free desktop is reserved for its update" held_by "$other" bootc-vdi
   if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
   person ben full "$POOL"
@@ -425,6 +454,8 @@ test_all() {
   until_ok 180 "Ana's desktop is free again" free "$ana"
   person ben leave "$other"
   until_ok 180 "Ben's desktop is free again" free "$other"
+  desks status | grep "$IMAGE:v2: .*serious vulnerabilities with a fix.*(scanned " || fail "status does not know the scan: $(desks status)"
+  ok "status shows the last scan of the image"
 
   say "A version that fails"
   fleet v2 /etc/corral-bad

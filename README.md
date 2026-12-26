@@ -168,6 +168,8 @@ fleet does not have. Nearly every image has some, so only what is new counts. Wi
   of Fedora can be like this. `--allow 'no-data=why'` goes on all the same.
 - For the image that people have now, run it each day with `--report FILE`. The file has
   all findings with a fix, the digest, the time, and the age of the data.
+- With `--save`, `corral bootc-vdi status` shows how many serious ones the images have
+  that desktops run, and says so when the last scan is older than a week.
 
 What it misses, tried in December 2026 on bootc images:
 
