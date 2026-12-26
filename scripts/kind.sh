@@ -170,13 +170,17 @@ sign_in() {
   flightctl config set-organization "$org"
 }
 
-up() {
+cluster() {
   say "Cluster and registry"
   grep -qx "$CLUSTER" <<<"$(kind get clusters 2>/dev/null)" || kind create cluster --name "$CLUSTER" --wait 120s
   docker inspect "$REGISTRY" >/dev/null 2>&1 ||
     docker run -d --name "$REGISTRY" --network kind docker.io/library/registry:2 >/dev/null
   sudo sed -i "/ api\.$DOMAIN$/d" /etc/hosts
   echo "$(node_ip) api.$DOMAIN" | sudo tee -a /etc/hosts
+}
+
+up() {
+  cluster
   say "Corral and the plugin"
   corral_tools
   say "KubeVirt, storage and Flight Control"
@@ -606,6 +610,9 @@ down() {
   docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
   sudo sed -i "/ api\.$DOMAIN$/d" /etc/hosts
 }
+
+# client/fleet-test.sh takes the functions only.
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
 case ${1:-} in
   up) up ;;

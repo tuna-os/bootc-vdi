@@ -47,7 +47,17 @@ spec:
             - path: /etc/corral-client.conf
               content: |
                 SERVER=https://desktops.example.com/
+      updatePolicy:
+        updateSchedule: {at: "0 3 * * *", timeZone: "Europe/Berlin", startGraceDuration: "2h"}
 ```
+
+**Give the fleet hours, as here.** A new image restarts the PC, also under a person who
+works on it. With `updateSchedule`, it does so between 3 and 5 at night only. A PC that
+is off at that time stays as it is, so leave them on, or let the firmware wake them.
+The hours count for a new address too.
+
+Install the PC from the name that the fleet has. With another name it restarts once
+when it joins, although the image is the same.
 
 For the first start, put the file and the agent's `/etc/flightctl/config.yaml` into an
 image of your own:
@@ -86,5 +96,6 @@ also with a second factor.
 
 ## Try it
 
-`test.sh IMAGE` boots the image in a VM and looks at its screen. The `client` workflow
-runs it.
+`test.sh IMAGE` boots the image in a VM and looks at its screen. `fleet-test.sh IMAGE`
+lets it join a Flight Control in kind and updates it with a fleet. The `client`
+workflow runs both.

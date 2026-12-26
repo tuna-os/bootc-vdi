@@ -240,8 +240,8 @@ and the broker gives a desktop to persons only.
    Corral's dashboard. Built.
 4. **Updates that wait for people.** Built, with a button in Corral.
 5. **Fresh desktops** from the fleet's image, with home disks. Built.
-6. **The computers on the desks.** The [image](../client/README.md) starts and shows
-   the page in a VM. It has not run on a real PC or updated with a fleet yet.
+6. **The computers on the desks.** The [image](../client/README.md) starts, shows
+   the page and updates with a fleet, in a VM. It has not run on a real PC yet.
 
 The screen matters for all of them. Corral's
 [integrated display](https://github.com/tuna-os/corral/blob/main/display/README.md) is a prototype. One-click connect

@@ -18,5 +18,6 @@ RUN useradd --home-dir /run/corral-client --no-create-home --shell /bin/bash des
     find /usr/share/wayland-sessions /usr/share/xsessions -name '*.desktop' ! -name gnome-kiosk-script-wayland.desktop -delete && \
     rm -f /etc/xdg/autostart/*.desktop && \
     systemctl set-default graphical.target && \
-    systemctl enable gdm.service flightctl-agent.service
+    systemctl enable gdm.service flightctl-agent.service && \
+    systemctl mask bootc-fetch-apply-updates.timer # it restarts the PC when it likes; the fleet does not
 RUN bootc container lint
