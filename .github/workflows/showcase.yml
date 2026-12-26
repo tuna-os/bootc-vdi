@@ -5,9 +5,6 @@ name: showcase
 
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/showcase-site]
-    paths: [showcase/record/**, .github/workflows/showcase.yml]
 
 permissions:
   contents: read
