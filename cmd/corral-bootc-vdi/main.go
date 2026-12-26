@@ -24,6 +24,7 @@ import (
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/flightctl"
 	"github.com/tuna-os/bootc-vdi/internal/kube"
+	"github.com/tuna-os/bootc-vdi/internal/scan"
 )
 
 var version = "0.1.0"
@@ -67,7 +68,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), followCmd(o), scanCmd(), cleanCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), followCmd(o), scanCmd(o), cleanCmd(o), uiCmd(o))
 	return c
 }
 
@@ -216,6 +217,28 @@ func (o *options) noNewImages(ctx context.Context) {
 	}
 }
 
+// scans says what the last scan found in the images that desktops run.
+func (o *options) scans(ctx context.Context, desktops []desk.State) {
+	images := map[string]bool{}
+	for _, d := range desktops {
+		if d.Image != "" {
+			images[d.Image] = true
+		}
+	}
+	cluster, err := o.connect()
+	var scans []scan.Summary
+	if err == nil {
+		scans, err = cluster.Scans(ctx)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Warning: the last scans of the images cannot be read:", err)
+		return
+	}
+	for _, line := range scan.Say(slices.Sorted(maps.Keys(images)), scans, time.Now()) {
+		fmt.Println(line)
+	}
+}
+
 func statusCmd(o *options) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
@@ -246,7 +269,11 @@ func statusCmd(o *options) *cobra.Command {
 			for _, g := range s.Gone {
 				fmt.Fprintf(w, "%s\t%s\tVM deleted\t\tits device %s is left: corral bootc-vdi clean\n", g.Pool, g.VM, g.Device) //nolint:errcheck // Flush reports it
 			}
-			return w.Flush()
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			o.scans(cmd.Context(), s.Desktops)
+			return nil
 		},
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "Print JSON")

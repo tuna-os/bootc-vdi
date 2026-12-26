@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,7 @@ type scanner struct {
 	limit  string
 	allow  map[string]string
 	report string
+	save   func(context.Context, scan.Report) error // may be nil
 }
 
 func (s scanner) check(ctx context.Context, image, than string) error {
@@ -55,6 +57,11 @@ func (s scanner) check(ctx context.Context, image, than string) error {
 			return err
 		}
 		if err := os.WriteFile(s.report, append(data, '\n'), 0o600); err != nil {
+			return err
+		}
+	}
+	if s.save != nil { // also if the image fails: people may run it already
+		if err := s.save(ctx, next); err != nil {
 			return err
 		}
 	}
@@ -106,8 +113,9 @@ func (s scanner) check(ctx context.Context, image, than string) error {
 		image, len(worse), s.limit, map[bool]string{true: ", and are not in " + than}[now != nil])
 }
 
-func scanCmd() *cobra.Command {
-	var than, fleet, limit, report string
+func scanCmd(o *options) *cobra.Command {
+	var than, fleet, limit, report, as string
+	var save bool
 	var allow []string
 	var account account
 	c := &cobra.Command{
@@ -122,7 +130,8 @@ Without both, each serious one with a fix counts, and nearly every image has som
 One that is used in attacks counts whatever its severity is. It also fails if the
 scanner has no data for the system in the image, because then it finds nothing.
 
-It needs the grype command, and only reads. It runs well as a check on the change of
+It needs the grype command, and changes no fleet. --save keeps the numbers in the
+namespace of the pools, and status shows them. It runs well as a check on the change of
 the fleet in Git. What people install in their home folder is not in the image.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !slices.Contains(scan.Severities, limit) {
@@ -148,7 +157,17 @@ the fleet in Git. What people install in their home folder is not in the image.`
 					return fmt.Errorf("fleet %s has no image", fleet)
 				}
 			}
-			return scanner{grype: runGrype, out: cmd.OutOrStdout(), limit: limit, allow: allowed, report: report}.check(cmd.Context(), args[0], than)
+			s := scanner{grype: runGrype, out: cmd.OutOrStdout(), limit: limit, allow: allowed, report: report}
+			if save {
+				cluster, err := o.connect()
+				if err != nil {
+					return err
+				}
+				s.save = func(ctx context.Context, r scan.Report) error {
+					return cluster.SaveScan(ctx, r.Summary(cmp.Or(as, args[0])))
+				}
+			}
+			return s.check(cmd.Context(), args[0], than)
 		},
 	}
 	f := c.Flags()
@@ -157,6 +176,8 @@ the fleet in Git. What people install in their home folder is not in the image.`
 	f.StringVar(&limit, "limit", "high", "Least severity that counts: "+strings.Join(scan.Severities, ", "))
 	f.StringArrayVar(&allow, "allow", nil, "Let one through and say why: ID=why, or "+scan.NoData+"=why for a system without data")
 	f.StringVar(&report, "report", "", "Write the result to this file, as JSON")
+	f.BoolVar(&save, "save", false, "Keep the numbers in the cluster, for status")
+	f.StringVar(&as, "as", "", "With --save: the name that the fleet has for the image, if you scan it at another address")
 	account.flags(c)
 	c.MarkFlagsMutuallyExclusive("than", "fleet")
 	return c
