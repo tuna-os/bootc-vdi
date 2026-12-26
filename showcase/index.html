@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bootc-vdi: desktops that update while nobody uses them</title>
+<meta name="description" content="Virtual desktops from one bootc image on KubeVirt. An update waits while a person uses a desktop.">
+<style>
+  :root {
+    --bg: #f7f6f3; --card: #ffffff; --ink: #1b1f27; --muted: #59626f; --line: #e2ded6;
+    --accent: #f08a3c; --accent-ink: #1b1f27; --code: #14171d; --code-ink: #e7eaf0;
+    --wait: #8a5a00; --go: #17703f; --stop: #a2342a;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111318; --card: #1a1d24; --ink: #eceef2; --muted: #a3acba; --line: #2c313b; --code: #0b0d11; --wait: #f0b548; --go: #5fd08e; --stop: #ff8d80; }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: inherit; text-underline-offset: 3px; }
+  .wrap { max-width: 62rem; margin: 0 auto; padding: 0 20px; }
+  nav { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; padding: 18px 0; font-size: 15px; }
+  nav b { margin-right: auto; font-size: 17px; }
+  nav a { color: var(--muted); }
+  @media (max-width: 480px) { nav { gap: 14px; } nav b { width: 100%; } }
+  h1 { font-size: clamp(2.1rem, 7vw, 3.6rem); line-height: 1.08; letter-spacing: -0.025em; margin: 32px 0 16px; max-width: 19ch; text-wrap: balance; }
+  h1 em { font-style: normal; box-shadow: inset 0 -0.28em 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+  h2 { font-size: clamp(1.5rem, 4.5vw, 2rem); line-height: 1.2; letter-spacing: -0.015em; margin: 0 0 8px; }
+  h3 { font-size: 1.05rem; margin: 0 0 4px; }
+  p { margin: 0 0 14px; }
+  .lead { font-size: 1.15rem; color: var(--muted); max-width: 40rem; }
+  .actions { display: flex; gap: 12px; flex-wrap: wrap; margin: 22px 0 14px; }
+  .btn { display: inline-block; padding: 11px 18px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); text-decoration: none; font-weight: 600; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .status { font-size: 14px; color: var(--muted); }
+  .status strong { color: var(--wait); }
+  section { padding: 56px 0 0; }
+  figure { margin: 24px 0 0; }
+  figure img, figure video { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 12px; background: #111418; }
+  figcaption { font-size: 14px; color: var(--muted); margin-top: 8px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); margin-top: 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15.5px; }
+  #update .grid { grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); }
+  .tag { display: inline-block; font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px; }
+  .tag.go { color: var(--go); } .tag.wait { color: var(--wait); } .tag.stop { color: var(--stop); }
+  .split { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); align-items: start; }
+  .split figure { margin: 0; }
+  ol.try { padding-left: 1.2rem; }
+  ol.try li, ul.plain li { margin-bottom: 8px; }
+  .flow { display: grid; gap: 10px; margin-top: 20px; grid-template-columns: 1fr; }
+  .flow > div { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .flow .who { font-weight: 700; }
+  .flow p { margin: 0; color: var(--muted); font-size: 15.5px; }
+  pre { background: var(--code); color: var(--code-ink); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace; margin: 8px 0 18px; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .92em; }
+  .steps h3 { margin-top: 18px; }
+  .note { border-left: 4px solid var(--accent); padding: 2px 0 2px 16px; color: var(--muted); }
+  footer { margin-top: 64px; padding: 24px 0 40px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <b>bootc-vdi</b>
+    <a href="#watch">Watch</a>
+    <a href="#try">Try it</a>
+    <a href="#how">How it works</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/tuna-os/bootc-vdi">GitHub</a>
+  </nav>
+
+  <header>
+    <h1>Desktops that update <em>while nobody is using them</em></h1>
+    <p class="lead">Describe your desktop as one bootc image. Each person gets a virtual machine with it on KubeVirt. Change the image, and each desktop takes it when it is free. An update waits while a person uses the desktop.</p>
+    <div class="actions">
+      <a class="btn primary" href="#try">Try it in your browser</a>
+      <a class="btn" href="#install">Install it</a>
+    </div>
+    <p class="status"><strong>Early.</strong> It works in a test cluster. Nobody runs it for real yet that we know of.</p>
+  </header>
+
+  <section id="watch">
+    <h2>Watch a desk PC</h2>
+    <p class="lead">A person signs in, gets a desktop and walks away. The image changes. They come back to the same desktop, updated.</p>
+    <figure>
+      <video controls muted playsinline preload="metadata" poster="media/clip-poster.jpg" src="media/clip.mp4"></video>
+      <figcaption>A recording of the desk PC image in a virtual machine, with real Corral, KubeVirt and Flight Control in a test cluster. Two stand-ins: a sign-in page that asks only for a name, and a desktop with no graphical system. A script plays the person. Long waits are cut, and the link that manages the desktop is blurred.</figcaption>
+    </figure>
+  </section>
+
+  <section id="update">
+    <h2>You change the image. Each desktop takes it in turn.</h2>
+    <p class="lead">What happens depends on who has the desktop right now.</p>
+    <div class="grid">
+      <div class="card"><span class="tag go">Nobody has it</span><h3>It updates now</h3><p>It is reserved, updated and given back. Two desktops of a pool at a time, unless you say otherwise. Nobody can get it in that time.</p></div>
+      <div class="card"><span class="tag wait">A person is using it</span><h3>It waits</h3><p>Nothing restarts under them. Corral shows an <b>Update</b> button, and they say when. You can set a last day, for example seven days, after which it restarts.</p></div>
+      <div class="card"><span class="tag go">Its person is away</span><h3>It updates and stays theirs</h3><p>Corral stopped it at the end of the session and keeps it for them. It starts, updates and stops again. They keep the desktop and its files.</p></div>
+      <div class="card"><span class="tag stop">The update fails</span><h3>It goes back</h3><p>Flight Control's agent returns to the old version. No other desktop of the pool starts that version, and your next change repairs it.</p></div>
+    </div>
+  </section>
+
+  <section id="try">
+    <h2>Try it</h2>
+    <div class="split">
+      <div>
+        <p>This is Corral's real dashboard, running wholly in your browser against a pretend cluster. Nothing to install.</p>
+        <ol class="try">
+          <li>You hold <b>office-1</b>. An update waits. Press <b>Update</b>.</li>
+          <li>Look at <b>office-2</b>. Its person is away, so it updates by itself.</li>
+          <li>Get a second desktop from the <b>lab</b> pool, then release it.</li>
+        </ol>
+        <div class="actions"><a class="btn primary" href="demo/#sel=desktops">Open the demo</a></div>
+        <p class="note">Simulated: there are no virtual machines, timers end the updates, and the desktop screens do not connect. Reload the page to see other people's desktops change.</p>
+      </div>
+      <figure>
+        <picture><source media="(max-width: 600px)" srcset="media/demo-phone.png"><img src="media/demo.png" alt="Corral's Desktops page: your desktop with an Update button, another person's desktop updating while nobody uses it, and two pools."></picture>
+        <figcaption>The demo's Desktops page.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="how">
+    <h2>How it works</h2>
+    <p class="lead">Three projects do one job each. bootc-vdi connects them.</p>
+    <div class="flow">
+      <div><p class="who">Flight Control</p><p>Gives each desktop its image and settings, and updates it. You change the fleet here, by hand or from Git.</p></div>
+      <div><p class="who">bootc-vdi</p><p>A Corral plugin and a controller. Desktops join Flight Control by themselves, and an update waits while a person uses one.</p></div>
+      <div><p class="who">Corral</p><p>Knows who has which desktop, when it is free, and shows its screen.</p></div>
+      <div><p class="who">KubeVirt</p><p>Runs the desktops.</p></div>
+    </div>
+    <div class="grid">
+      <div class="card"><h3>Check an image first</h3><p><code>corral bootc-vdi scan</code> fails if the new image has a serious vulnerability with a fix that the current one does not have. It uses Grype, and misses some things: see its limits in the README.</p></div>
+      <div class="card"><h3>Desktops made new each time</h3><p>For kiosks and labs, a pool can make a new desktop for each session. It takes the fleet's image with <code>corral bootc-vdi follow</code>.</p></div>
+    </div>
+  </section>
+
+  <section id="desk">
+    <h2>The computer on the desk</h2>
+    <div class="split">
+      <div>
+        <p>Any browser works. For a PC that should show desktops and nothing else, there is a second bootc image. It starts, a person signs in to Corral, and their desktop fills the screen.</p>
+        <ul class="plain">
+          <li>After 30 minutes without a key or the mouse, or your own time, it signs the person out.</li>
+          <li>The home folder and the browser's files are in memory. Nothing of a person stays on the disk.</li>
+          <li>Flight Control updates it like the desktops, at the hours that you give.</li>
+        </ul>
+        <p class="note">It is new. It has run in a virtual machine only, not on a real PC. There is no ready image: you build your own.</p>
+      </div>
+      <figure>
+        <img src="media/desk-setup.jpg" alt="The desk PC's screen: This computer does not know its server yet.">
+        <figcaption>A real screen of the desk PC image, from its automated test in a virtual machine: the first start, before it has an address.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="install" class="steps">
+    <h2>Install</h2>
+    <p class="lead">You need KubeVirt with snapshots, Flight Control 1.4 with Kubernetes sign-in in the same cluster, and Corral. Your desktop image needs Flight Control's agent, in the version of your service, and cloud-init.</p>
+
+    <h3>1. Install the plugin</h3>
+<pre>corral marketplace add tuna-os \
+  https://github.com/tuna-os/bootc-vdi/releases/latest/download/marketplace-index.json \
+  --signer-identity https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/heads/main \
+  --signer-issuer https://token.actions.githubusercontent.com
+corral plugin info tuna-os/bootc-vdi    # what it may do
+corral plugin install tuna-os/bootc-vdi --accept-permissions</pre>
+
+    <h3>2. Install the controller</h3>
+    <p>Name the namespace of your pools. It shows what the controller may do, and asks.</p>
+<pre>corral bootc-vdi install --namespace corral-vms</pre>
+
+    <h3>3. Make a fleet in Flight Control with your image</h3>
+    <p>Its selector needs both labels. The second is how updates wait for people.</p>
+<pre>selector:
+  matchLabels:
+    corral.dev/pool: office
+    corral.dev/updates: "on"</pre>
+
+    <h3>4. Make the pool, and let it join</h3>
+<pre>corral vdi pool create office --image registry.example.com/desktop:stable --size 25
+flightctl certificate request --expiration 365d > agent.yaml
+corral bootc-vdi join office --fleet office --agent-config agent.yaml
+rm agent.yaml</pre>
+
+    <p>After that you only change the fleet. To try all of it on one Linux machine with KVM first, see <code>scripts/kind.sh</code> in the <a href="https://github.com/tuna-os/bootc-vdi#try-it-on-one-machine">README</a>.</p>
+  </section>
+
+  <footer>
+    <p><a href="https://github.com/tuna-os/bootc-vdi">bootc-vdi</a> and <a href="https://github.com/tuna-os/corral">Corral</a> are open source under Apache-2.0. Commands and limits can change while the project is early: the README is the reference.</p>
+  </footer>
+</div>
+</body>
+</html>
