@@ -56,6 +56,10 @@ works on it. With `updateSchedule`, it does so between 3 and 5 at night only. A 
 is off at that time stays as it is, so leave them on, or let the firmware wake them.
 The hours count for a new address too.
 
+**Try each new image on one PC first**, with a fleet of its own. If an image does not
+start, the PC does not go back by itself; somebody has to choose the last version in its
+boot menu.
+
 Install the PC from the name that the fleet has. With another name it restarts once
 when it joins, although the image is the same.
 
