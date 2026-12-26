@@ -1,0 +1,62 @@
+#!/usr/bin/bash
+# corral-client: shows Corral's Desktops page in a browser that fills the screen, and
+# begins anew after each person. It runs in the kiosk session of the user desk.
+#
+# /etc/corral-client.conf has:
+#   SERVER=https://desktops.example.com/   the address of corral web
+#   IDLE=30                                minutes without a key or the mouse after
+#                                          which the person is signed out. 0: never
+set -u
+CONF=/etc/corral-client.conf
+NOBODY=file:///usr/share/corral-client/setup.html
+
+setting() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n 1; }
+
+# idle prints for how many seconds nobody has used a key or the mouse.
+idle() {
+  gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core \
+    --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null | sed -n 's/^(uint64 \([0-9]*\),)$/\1/p' | { read -r ms && echo $((ms / 1000)); }
+}
+
+while :; do
+  server=$(setting SERVER)
+  case $server in
+    https://* | http://*) ;;
+    *) server=$NOBODY ;;
+  esac
+  limit=$(setting IDLE)
+  [[ $limit =~ ^[0-9]{1,4}$ ]] || limit=30
+  limit=$((10#$limit * 60))
+
+  # The profile is in memory, and it is gone before the next person comes.
+  profile=$(mktemp -d "${XDG_RUNTIME_DIR:?}/browser.XXXXXX") || exit 1
+  before=$(cat "$CONF" 2>/dev/null)
+  began=$SECONDS
+  setsid chromium-browser --kiosk --incognito --user-data-dir="$profile" --ozone-platform=wayland \
+    --no-first-run --disable-session-crashed-bubble --noerrdialogs --password-store=basic -- "$server" &
+  browser=$!
+
+  while kill -0 "$browser" 2>/dev/null; do
+    sleep 5
+    if [ "$(cat "$CONF" 2>/dev/null)" != "$before" ]; then
+      echo "the settings changed"
+      break
+    fi
+    quiet=$(idle)
+    # Without a key since the browser began, nobody has signed in.
+    if [ "$limit" -gt 0 ] && [ -n "$quiet" ] && [ "$quiet" -ge "$limit" ] && [ "$quiet" -lt $((SECONDS - began)) ]; then
+      echo "nobody was there for $quiet seconds"
+      break
+    fi
+  done
+  # The whole group: a browser has many processes.
+  kill -TERM -- "-$browser" 2>/dev/null
+  for _ in 1 2 3 4 5 6; do
+    kill -0 -- "-$browser" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -KILL -- "-$browser" 2>/dev/null
+  wait "$browser" 2>/dev/null
+  rm -rf "$profile"
+  sleep 1
+done
