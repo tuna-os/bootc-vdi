@@ -1,0 +1,58 @@
+name: showcase
+
+# Records the clip of the showcase page: a desk PC in a VM, and a real cluster.
+# It publishes nothing. The clip is an artifact, and it is in the log too.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/showcase-site]
+    paths: [showcase/record/**, .github/workflows/showcase.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: showcase-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      KIND_VERSION: v0.30.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install the tools
+        run: |
+          curl -fsSLo kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install kind /usr/local/bin/kind
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman qemu-system-x86 imagemagick ffmpeg nginx fonts-dejavu-core
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo chmod 666 /dev/kvm
+      - name: The image of the desk PC
+        run: sudo podman build -t localhost/corral-client client
+      - name: Record
+        run: showcase/record/record.sh localhost/corral-client
+        env:
+          OUT: ${{ runner.temp }}/showcase
+      - name: Make the clip
+        if: always()
+        run: showcase/record/publish.sh "${{ runner.temp }}/showcase"
+      - name: Keep the clip
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: showcase
+          path: |
+            ${{ runner.temp }}/showcase/clip.mp4
+            ${{ runner.temp }}/showcase/stills
+          if-no-files-found: ignore

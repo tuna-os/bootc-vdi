@@ -1,0 +1,8 @@
+[Unit]
+Description=The browser's debugging port, for the recording only
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/libexec/forward.py
+
+[Install]
+WantedBy=multi-user.target

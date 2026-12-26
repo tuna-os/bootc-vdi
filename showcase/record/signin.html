@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+<style>
+  body { font: 20px "Noto Sans", system-ui, sans-serif; background: #f4f6f9; color: #1c2430; display: grid; place-content: center; height: 100vh; margin: 0; }
+  form { background: #fff; border: 1px solid #d5dbe3; border-radius: 12px; padding: 32px; width: 22em; }
+  input, button { font: inherit; box-sizing: border-box; width: 100%; padding: 10px 12px; margin-top: 12px; border-radius: 8px; border: 1px solid #c3cad4; }
+  button { background: #ef8a3d; border-color: #ef8a3d; color: #1c2430; font-weight: 600; }
+  p { color: #5c6776; font-size: 15px; }
+</style>
+<form action="/enter">
+  <strong>Sign in to your desktop</strong>
+  <p>A stand-in for a company's own sign-in.</p>
+  <label>Name<input name="who" autofocus autocomplete="off"></label>
+  <button>Sign in</button>
+</form>
+</html>
