@@ -111,6 +111,16 @@ spec:
             # it when it runs in the same cluster, so there is no password.
             - name: FLIGHTCTL_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
+          ports:
+            - {name: metrics, containerPort: 9090}
+          # Not ready: it saw no desktops for 5 minutes, for example because Flight
+          # Control is away. Not alive: it did not end a round for 15 minutes.
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 60
           resources:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {memory: 256Mi}

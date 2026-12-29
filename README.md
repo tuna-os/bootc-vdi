@@ -83,6 +83,9 @@ writes what it did to the ConfigMap `bootc-vdi-status` in its own namespace, and
 `status` reads that. In that ConfigMap, a report about many desktops is compressed. All commands use `corral-vms`, or the namespace that you give
 with `--namespace`.
 
+The controller has health checks and metrics for Prometheus:
+[docs/observability.md](docs/observability.md) has them, and alerts to begin with.
+
 Corral shows the same: the widget **Desktop updates** and the page **Desktop
 images** come from this plugin. A person whose desktop has an update waiting sees
 **Update** beside it. That button needs Corral 0.10.0; `update-now` does the same
