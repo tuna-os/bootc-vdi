@@ -94,10 +94,25 @@ storage() {
   kubectl apply -k "$dir/snapshotter/deploy/kubernetes/snapshot-controller" >/dev/null
   git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir/driver"
   "$dir/driver/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
-  # It copies whole disks, and with a big one that takes longer than a minute, when
-  # these two would give up.
-  kubectl get statefulset csi-hostpathplugin -o json |
-    jq '(.spec.template.spec.containers[] | select(.name == "csi-snapshotter" or .name == "csi-provisioner").args) += ["--timeout=15m"]' |
+  # It packs whole disks and compresses them. For the disk of a real desktop that takes
+  # longer than the five minutes that KubeVirt gives a snapshot, and than the minute
+  # after which two of its helpers give up. So its tar leaves out the empty parts, and
+  # does not compress.
+  cat >"$dir/tar" <<'TAR'
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case $1 in
+  czf) shift; exec tar -cSf "$@" ;;
+  zxvf) shift; exec tar -xvf "$@" ;;
+esac
+exec tar "$@"
+TAR
+  kubectl create configmap csi-hostpath-tar --from-file="$dir/tar"
+  kubectl get statefulset csi-hostpathplugin -o json | jq '
+    .spec.template.spec |= (
+      .volumes += [{name: "tar", configMap: {name: "csi-hostpath-tar", defaultMode: 493}}] |
+      (.containers[] | select(.name == "hostpath").volumeMounts) += [{name: "tar", mountPath: "/usr/local/bin/tar", subPath: "tar"}] |
+      (.containers[] | select(.name == "csi-snapshotter" or .name == "csi-provisioner").args) += ["--timeout=15m"])' |
     kubectl replace -f -
   kubectl rollout status statefulset/csi-hostpathplugin --timeout=5m
   kubectl apply -f "$dir/driver/examples/csi-storageclass.yaml"
