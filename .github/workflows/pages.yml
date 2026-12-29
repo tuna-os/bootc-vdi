@@ -1,7 +1,7 @@
 name: pages
 
 # Publishes the showcase page, with Corral's browser demo, to GitHub Pages.
-# Run it by hand to take a newer demo from Corral.
+# For a newer demo, change the commit of Corral below.
 
 on:
   workflow_dispatch:
@@ -28,12 +28,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tuna-os/corral
+          ref: d0fc40e039aef14330d6a4510d77aca9a81d697e # main of 2026-12-29
           path: corral-src
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: corral-src/go.mod
-          cache: false
+          cache: false # this is published, so it takes nothing that another run left
       - run: CORRAL_DIR="$PWD/corral-src" showcase/build.sh "$RUNNER_TEMP/site"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
