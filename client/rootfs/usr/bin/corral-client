@@ -3,9 +3,10 @@
 # begins anew after each person. It runs in the kiosk session of the user desk.
 #
 # /etc/corral-client.conf has:
-#   SERVER=https://desktops.example.com/   the address of corral web
+#   SERVER=https://desktops.example.com/desk   the page of a person in corral web
 #   IDLE=30                                minutes without a key or the mouse after
 #                                          which the person is signed out. 0: never
+#   INSECURE=yes                           also open an http: address, for a test
 set -u
 CONF=/etc/corral-client.conf
 NOBODY=file:///usr/share/corral-client/setup.html
@@ -21,7 +22,14 @@ idle() {
 while :; do
   server=$(setting SERVER)
   case $server in
-    https://* | http://*) ;;
+    https://*) ;;
+    http://*)
+      # Everybody on the way could read the sign-in and the screen.
+      if [ "$(setting INSECURE)" != yes ]; then
+        echo "not opened: the address is not https:, and there is no INSECURE=yes"
+        server=$NOBODY#insecure
+      fi
+      ;;
     *) server=$NOBODY ;;
   esac
   limit=$(setting IDLE)

@@ -23,12 +23,17 @@ PC with [bootc](https://bootc-dev.github.io/bootc/), for example with an install
 One file, `/etc/corral-client.conf`:
 
 ```sh
-SERVER=https://desktops.example.com/
+SERVER=https://desktops.example.com/desk
 IDLE=30
 ```
 
-- `SERVER` is the address of `corral web`. Without it, the screen says that the
-  computer does not know its server.
+- `SERVER` is the address of `corral web`. Its page `/desk` has the person's desktops
+  and nothing else; it needs a Corral after v0.10.0. With v0.10.0, use
+  `https://desktops.example.com/#sel=desktops`. Without `SERVER`, the screen says that
+  the computer does not know its server.
+- The address has to begin with `https:`. With `http:`, others on the network could read
+  the sign-in and see the desktop, so the screen says that instead. For a test, the line
+  `INSECURE=yes` allows it.
 - `IDLE` is after how many minutes without a key or the mouse the person is signed out.
   `0` is never. Without the line it is 30. **A film counts as nobody there.** The
   desktop itself goes on as the [broker](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#sessions-and-reclaim)
@@ -46,7 +51,7 @@ spec:
           inline:
             - path: /etc/corral-client.conf
               content: |
-                SERVER=https://desktops.example.com/
+                SERVER=https://desktops.example.com/desk
       updatePolicy:
         updateSchedule: {at: "0 3 * * *", timeZone: "Europe/Berlin", startGraceDuration: "2h"}
 ```

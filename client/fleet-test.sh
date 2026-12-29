@@ -51,6 +51,7 @@ sudo podman push -q --tls-verify=false "$name:v2"
 fleet() {
   jq -n --arg image "$IMAGE:$1" --arg at "0 $2 * * *" --arg conf "SERVER=http://10.0.2.2:$port/
 IDLE=0
+INSECURE=yes
 " '{
     apiVersion: "flightctl.io/v1beta1", kind: "Fleet", metadata: {name: "desks"},
     spec: {

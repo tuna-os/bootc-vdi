@@ -47,7 +47,17 @@ async function signIn(page) {
   keys('a', 'n', 'a');
   await sleep(3);
   keys('ret');
-  await page.locator('#vdi-pools tbody tr').first().waitFor();
+  await page.locator('.desk-card').first().waitFor();
+}
+
+/** What the page says about a pool or a desktop. */
+const card = (page, name) => page.getByRole('region', { name, exact: true });
+async function open(page, vm) {
+  await card(page, vm).getByRole('button', { name: 'Open' }).click();
+  await until(600, `the screen of ${vm}`, async () => {
+    keys('shift'); // or the desk PC signs Ana out
+    return page.locator('#vnc-screen canvas').isVisible();
+  });
 }
 
 // back is for after a long wait: the connection to the browser can be gone, and
@@ -55,7 +65,7 @@ async function signIn(page) {
 async function back() {
   keys('shift');
   const page = await desk();
-  await page.locator('input[name=who], #vdi-mine tbody tr').first().waitFor();
+  await page.locator('input[name=who], .desk-card').first().waitFor();
   if (await page.locator('input[name=who]').count()) {
     console.log('the desk PC had signed out; Ana signs in again');
     await signIn(page);
@@ -72,18 +82,18 @@ async function main() {
   await sleep(5);
   mark('Ana signs in');
 
-  await page.locator('#vdi-pools tbody tr').first().getByRole('button', { name: 'Get a desktop' }).click();
-  const mine = page.locator('#vdi-mine tbody tr').first();
+  await card(page, process.env.POOL).getByRole('button', { name: 'Get a desktop' }).click();
   let vm = '';
   await until(600, 'Ana has a desktop that runs', () => {
     keys('shift');
     vm = holder('ana');
     return vm && vmStatus(vm) === 'Running';
   });
-  await mine.getByRole('button', { name: 'Connect' }).waitFor({ timeout: 180_000 });
+  await card(page, vm).getByText('On', { exact: true }).waitFor({ timeout: 180_000 });
+  if (await page.locator('#tree').isVisible()) throw new Error('the page has more than the desktops');
   await sleep(6);
   mark('Ana gets a desktop from the pool');
-  await mine.getByRole('button', { name: 'Connect' }).click();
+  await open(page, vm);
   await sleep(45);
   keys('shift');
   await sleep(5);
@@ -111,23 +121,13 @@ async function main() {
     return d.state === 'up to date' && d.image === version && vmStatus(vm) === 'Stopped' && !(lease(vm).metadata.annotations || {})['corral.dev/vdi-release'];
   });
   page = await back();
-  let row = page.locator('#vdi-mine tbody tr').first();
-  await row.getByRole('button', { name: 'Start' }).waitFor({ timeout: 180_000 });
+  await card(page, vm).getByText('Off', { exact: true }).waitFor({ timeout: 180_000 });
   keys('shift');
   await sleep(8);
   mark('The update is done');
-  await row.getByRole('button', { name: 'Start' }).click();
-  await until(600, 'the desktop runs again', () => {
-    keys('shift');
-    return vmStatus(vm) === 'Running';
-  });
-  page = await back();
-  row = page.locator('#vdi-mine tbody tr').first();
-  await row.getByRole('button', { name: 'Connect' }).waitFor({ timeout: 300_000 });
-  await sleep(6);
-  keys('shift');
-  mark('Ana starts the same desktop again, with the new image');
-  await row.getByRole('button', { name: 'Connect' }).click();
+  // It is off, so the page starts it, and shows its screen when it runs.
+  await open(page, vm);
+  mark('Ana opens the same desktop again, with the new image');
   await sleep(40);
   keys('shift');
   await sleep(10);
