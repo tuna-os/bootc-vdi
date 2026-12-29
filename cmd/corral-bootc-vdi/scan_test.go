@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tuna-os/bootc-vdi/internal/scan"
 )
@@ -58,5 +59,56 @@ func TestScan(t *testing.T) {
 				t.Error("the result is not saved")
 			}
 		})
+	}
+}
+
+// The signature must be of the digest that was scanned, and a bad one stops the image.
+func TestScanSigner(t *testing.T) {
+	grype := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "db" {
+			return []byte(`[{}]`), nil
+		}
+		return nil, os.WriteFile(strings.TrimPrefix(args[2], "--file="), []byte(`{"source":{"target":{"repoDigests":["other/desk@sha256:1","reg/desk@sha256:2"]}},"distro":{"name":"centos","version":"9"}}`), 0o600)
+	}
+	for _, bad := range []error{nil, errors.New("no signatures found")} {
+		var out bytes.Buffer
+		image := ""
+		cosign := func(_ context.Context, args ...string) ([]byte, error) { image = args[len(args)-1]; return nil, bad }
+		s := scanner{grype: grype, cosign: cosign, out: &out, limit: "high", signer: scan.Signer{Identity: "me", Issuer: "x"}}
+		err := s.check(t.Context(), "reg/desk:v1", "")
+		if (err == nil) != (bad == nil) || strings.Contains(out.String(), "Signed by me") != (bad == nil) {
+			t.Errorf("cosign says %v: %v\n%s", bad, err, &out)
+		}
+		if image != "reg/desk@sha256:2" {
+			t.Errorf("cosign looked at %s", image)
+		}
+	}
+	for _, args := range [][]string{{"--signer-identity=", "--signer-issuer="}, {"--signer-identity=me"}, {"--attestation=spdxjson"}} {
+		c := root()
+		c.SetArgs(append([]string{"scan", "reg/desk:v1"}, args...))
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		if err := c.Execute(); err == nil || !strings.Contains(err.Error(), "--signer-") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+}
+
+func TestGrypeData(t *testing.T) {
+	env, limit, err := grypeData("/db", "14d")
+	if want := "GRYPE_DB_CACHE_DIR=/db GRYPE_DB_AUTO_UPDATE=false GRYPE_DB_VALIDATE_AGE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=336h0m0s"; err != nil || limit != 14*24*time.Hour || strings.Join(env, " ") != want {
+		t.Errorf("%q, %v, %v", env, limit, err)
+	}
+	if env, limit, err := grypeData("", ""); len(env) != 0 || limit != 0 || err != nil {
+		t.Errorf("without the flags: %q, %v, %v", env, limit, err)
+	}
+	for _, bad := range []string{"none", "soon", "-1h"} {
+		if _, _, err := grypeData("", bad); err == nil {
+			t.Errorf("%q passed", bad)
+		}
+	}
+	s := scanner{grype: fakeGrype, out: &bytes.Buffer{}, limit: "high", maxAge: time.Hour}
+	if err := s.check(t.Context(), "centos/clean", ""); err == nil || !strings.Contains(err.Error(), "how old") {
+		t.Errorf("data without a date: %v", err)
 	}
 }
