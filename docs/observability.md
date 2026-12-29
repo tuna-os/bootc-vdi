@@ -11,8 +11,8 @@ and an empty one turns it off.
 
 Two controllers run, on two machines if there are two. One works, and it renews the
 Lease `bootc-vdi`. The other one waits: it is ready while it sees one that works, and
-its only metric is `bootc_vdi_leader 0`. It takes over at once when the first one ends,
-and after about 40 seconds when the machine of the first one dies.
+its only metric is `bootc_vdi_leader 0`. It takes over within seconds when the first one
+ends, and within a minute when the machine of the first one dies.
 
 There is no sign-in. Who can reach the Pod can read the names of your pools, and no
 names of persons or desktops. Close the port with a NetworkPolicy if that is too much.

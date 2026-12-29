@@ -95,7 +95,7 @@ metadata:
   namespace: bootc-vdi
   labels: {app.kubernetes.io/name: bootc-vdi}
 spec:
-  replicas: 2 # one works, and the other takes over within about 40 seconds
+  replicas: 2 # one works, and the other takes over within a minute
   # Not a rolling update: v0.1.0 does not know the Lease, and would work beside a
   # new one.
   strategy: {type: Recreate}

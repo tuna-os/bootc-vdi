@@ -164,8 +164,8 @@ The controller keeps nothing in memory that it needs: the Lease and the labels o
 the device say where it was, so it can restart at any time.
 
 Two controllers run, and one of them works: it holds the Lease `bootc-vdi` in their
-namespace. When it cannot renew that for 20 seconds, it stops. The other one takes over
-after 30, so there are never two at work, which would let too many desktops update.
+namespace. When it cannot renew that for 20 seconds, it stops. Another one takes over
+after 30 at the earliest, so there are never two at work, which would let too many desktops update.
 
 If Flight Control does not answer, the controller gives back each desktop that it
 borrowed and did not start yet, so nobody waits for a server that is away. An

@@ -539,8 +539,14 @@ test_all() {
   old=$(leader)
   next=$(waiting)
   metrics 'bootc_vdi_leader 0' "$next" || fail "two controllers work"
+  # Like a machine that dies: this one does not come back, and a new one finds no
+  # place. Else the new one may be faster than the one that waited.
+  kubectl cordon "$CLUSTER-control-plane"
   crash "$old"
-  until_ok 60 "the controller that waited takes over" new_leader "$old" "$next"
+  kubectl -n bootc-vdi delete pod "$old" --force --grace-period=0
+  until_ok 90 "the controller that waited takes over" new_leader "$old" "$next"
+  metrics 'bootc_vdi_leader 1' "$next" || fail "it does not say that it works"
+  kubectl uncordon "$CLUSTER-control-plane"
   answering 0
   sleep 60
   held_by "$other" ana || fail "Ana lost the desktop while Flight Control was away"
