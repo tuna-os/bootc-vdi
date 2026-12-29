@@ -10,8 +10,8 @@ mkdir -p stills small
 # A desktop's console shows the QR code and the address with which its owner
 # manages it in Flight Control. Blur them in every picture of a console.
 for f in frames/*.png; do
-  dark=$(convert "$f" -format '%[fx:p{370,240}.intensity<0.1&&p{1150,720}.intensity<0.1?1:0]' info: 2>/dev/null || echo 0)
-  [ "$dark" != 1 ] || convert "$f" -region 560x380+355+270 -blur 0x14 "$f"
+  dark=$(convert "$f" -format '%[fx:p{1000,400}.intensity<0.1&&p{1000,720}.intensity<0.1?1:0]' info: 2>/dev/null || echo 0)
+  [ "$dark" != 1 ] || convert "$f" -region 660x450+50+182 -blur 0x14 "$f"
 done
 
 # A still per scene: the frame after the mark, when the screen had settled.

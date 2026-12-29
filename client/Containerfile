@@ -7,7 +7,7 @@ RUN dnf -y install epel-release && dnf -y config-manager --set-enabled crb && \
     dnf -y install --setopt=install_weak_deps=False \
       gdm gnome-kiosk gnome-kiosk-script-session chromium mesa-dri-drivers \
       pipewire pipewire-pulseaudio wireplumber alsa-ucm NetworkManager-wifi \
-      google-noto-sans-vf-fonts google-noto-sans-mono-vf-fonts \
+      google-noto-sans-vf-fonts google-noto-sans-mono-vf-fonts google-noto-color-emoji-fonts \
       "flightctl-agent-$FLIGHTCTL_VERSION" && \
     dnf -y clean all && rm -rf /var/log/dnf* /var/lib/dnf /var/cache/*
 COPY rootfs /
