@@ -94,6 +94,12 @@ storage() {
   kubectl apply -k "$dir/snapshotter/deploy/kubernetes/snapshot-controller" >/dev/null
   git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir/driver"
   "$dir/driver/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
+  # It copies whole disks, and with a big one that takes longer than a minute, when
+  # these two would give up.
+  kubectl get statefulset csi-hostpathplugin -o json |
+    jq '(.spec.template.spec.containers[] | select(.name == "csi-snapshotter" or .name == "csi-provisioner").args) += ["--timeout=15m"]' |
+    kubectl replace -f -
+  kubectl rollout status statefulset/csi-hostpathplugin --timeout=5m
   kubectl apply -f "$dir/driver/examples/csi-storageclass.yaml"
   rm -rf "$dir"
 }
@@ -753,7 +759,7 @@ desktop() {
 
   say "A pool of GNOME desktops"
   fleet v1
-  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --disk 25Gi --mem 6G --cpu 3
+  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --disk 20Gi --mem 6G --cpu 3
   follower
 
   say "Ana and Ben work"
