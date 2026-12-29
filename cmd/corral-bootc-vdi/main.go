@@ -24,6 +24,7 @@ import (
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/flightctl"
 	"github.com/tuna-os/bootc-vdi/internal/kube"
+	"github.com/tuna-os/bootc-vdi/internal/monitor"
 	"github.com/tuna-os/bootc-vdi/internal/scan"
 )
 
@@ -136,6 +137,7 @@ func runCmd(o *options) *cobra.Command {
 	var parallel int
 	var drain bool
 	var timeout, every time.Duration
+	var listen string
 	c := &cobra.Command{
 		Use: "run", Args: cobra.NoArgs,
 		Short: "Run the controller (deploy/ runs this in the cluster)",
@@ -147,7 +149,8 @@ func runCmd(o *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+			log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+			watch := monitor.New(time.Now, o.namespaces)
 			controllers := make([]*desk.Controller, 0, len(o.namespaces))
 			for _, ns := range o.namespaces {
 				cluster, err := kube.Connect(o.context, ns)
@@ -157,14 +160,25 @@ func runCmd(o *options) *cobra.Command {
 				controllers = append(controllers, &desk.Controller{
 					Cluster: cluster, Fleets: fleets, Namespace: ns, Parallel: parallel, Timeout: timeout,
 					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home), Drain: drain,
+					Ended: func(r *desk.Report, err error) { watch.Round(ns, r, err) },
 				})
 			}
+			ctx, stop := context.WithCancel(cmd.Context())
+			defer stop()
 			var all sync.WaitGroup
+			var listening error
+			if listen != "" {
+				all.Go(func() {
+					if listening = watch.Serve(ctx, listen); listening != nil {
+						stop()
+					}
+				})
+			}
 			for _, c := range controllers {
-				all.Go(func() { c.Run(cmd.Context(), every) })
+				all.Go(func() { c.Run(ctx, every) })
 			}
 			all.Wait()
-			return nil
+			return listening
 		},
 	}
 	c.Flags().StringVar(&o.fc.Server, "server", os.Getenv("FLIGHTCTL_SERVER"), "Address of Flight Control, https://…")
@@ -173,6 +187,7 @@ func runCmd(o *options) *cobra.Command {
 	c.Flags().IntVar(&parallel, "parallel", 2, "Desktops of a pool that may join or update at once")
 	c.Flags().BoolVar(&drain, "drain", false, "Finish what has begun, and begin nothing. uninstall sets this")
 	c.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "Longest time for one update")
+	c.Flags().StringVar(&listen, "listen", ":9090", "Address for /healthz, /readyz and /metrics. Empty: none")
 	c.Flags().DurationVar(&every, "every", 10*time.Second, "Time between two looks at the desktops")
 	return c
 }
@@ -198,7 +213,7 @@ func (o *options) report(ctx context.Context) (kube.Status, error) {
 	if !ok {
 		return s, fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
 	}
-	return s, nil
+	return s, s.Broken
 }
 
 // noNewImages warns of pools that could not follow their fleet. Who may see the

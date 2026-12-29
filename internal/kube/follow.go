@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
@@ -13,14 +14,9 @@ import (
 // Sessions reads the desktops of a pool, and the VMs in no pool, which can be its
 // template.
 func (c *Cluster) Sessions(ctx context.Context, pool string) ([]desk.Session, []desk.Template, error) {
-	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, nil, err
-	}
 	var desktops []desk.Session
 	var templates []desk.Template
-	for i := range list.Items {
-		o := &list.Items[i]
+	err := c.each(ctx, vms, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
 		notes, labels := o.GetAnnotations(), o.GetLabels()
 		switch labels[desk.LabelPool] {
 		case "":
@@ -31,6 +27,10 @@ func (c *Cluster) Sessions(ctx context.Context, pool string) ([]desk.Session, []
 				Ephemeral: labels[desk.LabelMode] == "ephemeral", Taken: toVM(o).Assigned != "",
 			})
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return desktops, templates, nil
 }
@@ -52,15 +52,15 @@ func (c *Cluster) NoNewImage(ctx context.Context, template, reason string) error
 
 // WithoutNewImage has those reasons, by template.
 func (c *Cluster) WithoutNewImage(ctx context.Context) (map[string]string, error) {
-	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	out := map[string]string{}
+	err := c.each(ctx, vms, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
+		if reason := o.GetAnnotations()[desk.AnnoNoImage]; reason != "" {
+			out[o.GetName()] = reason
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	out := map[string]string{}
-	for i := range list.Items {
-		if reason := list.Items[i].GetAnnotations()[desk.AnnoNoImage]; reason != "" {
-			out[list.Items[i].GetName()] = reason
-		}
 	}
 	return out, nil
 }

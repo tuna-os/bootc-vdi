@@ -1,10 +1,16 @@
 package kube
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -27,6 +33,49 @@ const StatusName = "bootc-vdi-status"
 type Status struct {
 	Time time.Time `json:"time"`
 	desk.Report
+	// Broken says why the report cannot be read. The controller writes a new one
+	// within a minute.
+	Broken error `json:"-"`
+}
+
+// All namespaces share one ConfigMap, and Kubernetes takes 1 MiB for it. A report
+// longer than this is compressed, which makes it about a tenth.
+const (
+	plainReport = 32 << 10
+	compressed  = "gzip:"
+	maxReport   = 64 << 20
+)
+
+func (s Status) encode() (string, error) {
+	data, err := json.Marshal(s)
+	if err != nil || len(data) <= plainReport {
+		return string(data), err
+	}
+	var out bytes.Buffer
+	out.WriteString(compressed)
+	b64 := base64.NewEncoder(base64.StdEncoding, &out)
+	zip := gzip.NewWriter(b64)
+	_, err = zip.Write(data)
+	err = errors.Join(err, zip.Close(), b64.Close()) // before the text is taken
+	return out.String(), err
+}
+
+func decodeStatus(text string) (Status, error) {
+	var s Status
+	in := io.Reader(strings.NewReader(text))
+	if packed, ok := strings.CutPrefix(text, compressed); ok {
+		zip, err := gzip.NewReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(packed)))
+		if err != nil {
+			return s, err
+		}
+		in = io.LimitReader(zip, maxReport)
+	}
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return s, err
+	}
+	err = json.Unmarshal(data, &s)
+	return s, err
 }
 
 // Publisher writes the reports about this cluster's namespace to the ConfigMap in
@@ -39,11 +88,11 @@ func (c *Cluster) Publisher(home string) func(context.Context, desk.Report) erro
 		if now := c.now(); now.Sub(at) < time.Minute && reflect.DeepEqual(report, last) {
 			return nil
 		}
-		data, err := json.Marshal(Status{Time: c.now().UTC(), Report: report})
+		data, err := Status{Time: c.now().UTC(), Report: report}.encode()
 		if err != nil {
 			return err
 		}
-		patch, err := json.Marshal(map[string]any{"data": map[string]string{c.ns: string(data)}})
+		patch, err := json.Marshal(map[string]any{"data": map[string]string{c.ns: data}})
 		if err != nil {
 			return err
 		}
@@ -56,7 +105,7 @@ func (c *Cluster) Publisher(home string) func(context.Context, desk.Report) erro
 }
 
 // ReadStatus reads what all controllers with this home have published, by
-// namespace.
+// namespace. A report that is broken does not hide the others.
 func (c *Cluster) ReadStatus(ctx context.Context, home string) (map[string]Status, error) {
 	o, err := c.dyn.Resource(configMaps).Namespace(home).Get(ctx, StatusName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -71,9 +120,9 @@ func (c *Cluster) ReadStatus(ctx context.Context, home string) (map[string]Statu
 	}
 	out := map[string]Status{}
 	for ns, text := range data {
-		var s Status
-		if err := json.Unmarshal([]byte(text), &s); err != nil {
-			return nil, fmt.Errorf("the status of %s: %w", ns, err)
+		s, err := decodeStatus(text)
+		if err != nil {
+			s = Status{Broken: fmt.Errorf("the status of %s: %w", ns, err)}
 		}
 		out[ns] = s
 	}

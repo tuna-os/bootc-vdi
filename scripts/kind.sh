@@ -331,6 +331,12 @@ credential() {
   desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
   rm -f "$WORK/agent.yaml" "$WORK"/*.key
 }
+# metrics LINE: the controller says so to Prometheus.
+metrics() {
+  local pod
+  pod=$(kubectl -n bootc-vdi get pod -l app.kubernetes.io/name=bootc-vdi -o jsonpath='{.items[0].metadata.name}')
+  grep -qxF "$1" <<<"$(kubectl get --raw "/api/v1/namespaces/bootc-vdi/pods/$pod:9090/proxy/metrics")"
+}
 # lasts DAYS: the controller knows that the credential is good for so long.
 lasts() { desks status --json | jq -e --argjson days "$1" '.credentials[0].ends | fromdate > now + $days * 86400'; }
 # waits_until VM FROM TO: its person sees a last day that is so many days away. With
@@ -407,6 +413,7 @@ pool() {
   [ "$(flightctl get devices -o json | jq '[.items[].metadata.name] | unique | length')" = "$SIZE" ] ||
     fail "the desktops do not have an identity each"
   desks status
+  until_ok 60 "Prometheus could count the desktops" metrics "bootc_vdi_desktops{namespace=\"$NS\",pool=\"$POOL\",state=\"up to date\"} $SIZE"
 
   say "A new credential"
   grep -q "the credential of pool $POOL ends on" <<<"$(desks status 2>&1 >/dev/null)" || fail "no warning that the credential ends in a day"

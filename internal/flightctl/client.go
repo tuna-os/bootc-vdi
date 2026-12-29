@@ -172,6 +172,8 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
+const maxAnswer = 64 << 20
+
 func (c *Client) call(ctx context.Context, method, path, contentType string, body, into any) error {
 	var payload io.Reader
 	if body != nil {
@@ -208,9 +210,12 @@ func (c *Client) call(ctx context.Context, method, path, contentType string, bod
 		return err
 	}
 	defer res.Body.Close() //nolint:errcheck // nothing is written
-	data, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer+1))
 	if err != nil {
 		return err
+	}
+	if len(data) > maxAnswer {
+		return fmt.Errorf("%s %s: the answer has more than %d MiB", method, path, maxAnswer>>20)
 	}
 	switch {
 	case res.StatusCode == http.StatusNotFound:

@@ -38,6 +38,9 @@ func cut(s string) string {
 
 // stale says that the controller has stopped.
 func stale(s kube.Status, now time.Time) string {
+	if s.Broken != nil {
+		return s.Broken.Error()
+	}
 	if age := now.Sub(s.Time); age > 5*time.Minute {
 		return fmt.Sprintf("The controller has said nothing for %s. Is it running?", age.Round(time.Minute))
 	}

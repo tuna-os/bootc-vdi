@@ -1,12 +1,15 @@
 package kube
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +134,41 @@ func TestUIDs(t *testing.T) {
 	})
 	if got, err := c.UIDs(t.Context()); err == nil || got != nil {
 		t.Errorf("%v %v", got, err)
+	}
+}
+
+// A big pool comes in pages. A page that does not come is an error, and never a
+// shorter list: from that, clean would take desktops for deleted.
+func TestListsInPages(t *testing.T) {
+	c := cluster(t)
+	var lost bool
+	c.dyn.(*fake.FakeDynamicClient).PrependReactor("list", "virtualmachines", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		opts := a.(k8stesting.ListActionImpl).ListOptions
+		if opts.Limit != 500 {
+			t.Errorf("asked for %d at once", opts.Limit)
+		}
+		page, last := &unstructured.UnstructuredList{Object: map[string]any{"kind": "VirtualMachineList", "apiVersion": "kubevirt.io/v1"}}, opts.Continue == "2"
+		if last && lost {
+			return true, nil, apierrors.NewResourceExpired("too old")
+		}
+		if !last {
+			page.SetContinue(map[string]string{"": "1", "1": "2"}[opts.Continue])
+		}
+		page.Items = append(page.Items, *load(t, "kind: VirtualMachine\napiVersion: kubevirt.io/v1\nmetadata: {name: vm"+opts.Continue+", uid: u"+opts.Continue+", labels: {corral.dev/vdi-pool: office, bootc-vdi.corral.dev/fleet: f}}")[0])
+		return true, page, nil
+	})
+	if got, err := c.VMs(t.Context()); err != nil || len(got) != 3 || got[2].Name != "vm2" {
+		t.Errorf("%+v %v", got, err)
+	}
+	if got, err := c.UIDs(t.Context()); err != nil || len(got) != 3 {
+		t.Errorf("%v %v", got, err)
+	}
+	lost = true
+	if got, err := c.VMs(t.Context()); err == nil {
+		t.Errorf("a list without its last page: %+v", got)
+	}
+	if got, err := c.UIDs(t.Context()); err == nil || got != nil {
+		t.Errorf("a list without its last page: %v", got)
 	}
 }
 
@@ -269,6 +307,42 @@ func TestStatus(t *testing.T) {
 	got, err := c.ReadStatus(t.Context(), "home")
 	if err != nil || !reflect.DeepEqual(got["desks"].Report, report) || got["desks"].Time.Year() != 2026 {
 		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+// Kubernetes takes 1 MiB for the whole ConfigMap.
+func TestStatusOfManyDesktops(t *testing.T) {
+	var big desk.Report
+	id := func(i int) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(strconv.Itoa(i)))) }
+	for i := range 5000 {
+		big.Desktops = append(big.Desktops, desk.State{VM: "office-" + id(i)[:10], Pool: "office", State: "waits for a person",
+			Detail: "the person was asked", Image: "registry.example.com/desktops/office@sha256:" + id(i%3)})
+	}
+	for i := range 1000 {
+		big.Gone = append(big.Gone, desk.Gone{Device: id(i)[:52], VM: "office-" + id(i)[:10], UID: id(-i)[:36], Pool: "office"})
+	}
+	c := cluster(t)
+	c.dyn.(*fake.FakeDynamicClient).PrependReactor("patch", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if size := len(a.(k8stesting.PatchAction).GetPatch()); size > 512<<10 {
+			t.Errorf("the report has %d KiB", size>>10)
+		}
+		return false, nil, nil
+	})
+	o := load(t, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: bootc-vdi-status, namespace: home}\ndata: {broken: 'gzip:%', cut: '{'}")[0]
+	if _, err := c.dyn.Resource(configMaps).Namespace("home").Create(t.Context(), o, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Publisher("home")(t.Context(), big); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ReadStatus(t.Context(), "home")
+	if err != nil || got["desks"].Broken != nil || !reflect.DeepEqual(got["desks"].Report, big) {
+		t.Errorf("read %d desktops: %v %v", len(got["desks"].Desktops), got["desks"].Broken, err)
+	}
+	for _, ns := range []string{"broken", "cut"} {
+		if s := got[ns]; s.Broken == nil || !strings.Contains(s.Broken.Error(), ns) {
+			t.Errorf("%s: %+v", ns, s)
+		}
 	}
 }
 

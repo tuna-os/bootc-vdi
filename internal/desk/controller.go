@@ -20,6 +20,7 @@ type Controller struct {
 	Now       func() time.Time
 	Log       *slog.Logger
 	Publish   func(context.Context, Report) error // may be nil
+	Ended     func(*Report, error)                // after each round; may be nil
 	Drain     bool                                // finish what has begun, and begin nothing
 
 	last     map[string]string    // the last state that was logged, by VM UID
@@ -109,6 +110,9 @@ func (c *Controller) Run(ctx context.Context, every time.Duration) {
 		}
 		if err != nil && ctx.Err() == nil {
 			c.Log.Error("round", "error", err)
+		}
+		if c.Ended != nil {
+			c.Ended(report, err)
 		}
 		select {
 		case <-ctx.Done():

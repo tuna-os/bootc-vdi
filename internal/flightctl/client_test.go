@@ -29,6 +29,24 @@ func serve(t *testing.T, h http.HandlerFunc) *Client {
 	return c
 }
 
+func TestAnswerThatIsTooLong(t *testing.T) {
+	c := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.CopyN(w, spaces{}, maxAnswer+1)
+	})
+	if _, err := c.Devices(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "more than 64 MiB") {
+		t.Error(err)
+	}
+}
+
+type spaces struct{}
+
+func (spaces) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
 func TestListReadsAllPages(t *testing.T) {
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer secret" || r.URL.Query().Get("labelSelector") != "a=b" {

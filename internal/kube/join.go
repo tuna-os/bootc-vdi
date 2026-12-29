@@ -23,27 +23,26 @@ const diskName = "bootc-vdi-join"
 // the pool grew or for a new credential. ends is the end date of the credential,
 // or zero when it is not known.
 func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []byte, ends time.Time) ([]string, error) {
-	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool})
+	secret := pool + "-bootc-vdi"
+	var members []string
+	patches := map[string][]byte{}
+	// Look at all of them before the first change.
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool}, func(o *unstructured.Unstructured) (err error) {
+		members = append(members, o.GetName())
+		patches[o.GetName()], err = joinPatch(o, fleet, secret, ends)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(list.Items) == 0 {
+	if len(members) == 0 {
 		return nil, fmt.Errorf("pool %q has no desktops in namespace %s", pool, c.ns)
-	}
-	secret := pool + "-bootc-vdi"
-	patches := map[string][]byte{}
-	for i := range list.Items {
-		// Look at all of them before the first change.
-		if patches[list.Items[i].GetName()], err = joinPatch(&list.Items[i], fleet, secret, ends); err != nil {
-			return nil, err
-		}
 	}
 	if err := c.applySecret(ctx, secret, userData(agentConfig)); err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(list.Items))
-	for i := range list.Items {
-		name := list.Items[i].GetName()
+	names := make([]string, 0, len(members))
+	for _, name := range members {
 		if _, err := c.dyn.Resource(vms).Namespace(c.ns).Patch(ctx, name, types.JSONPatchType, patches[name], metav1.PatchOptions{}); err != nil {
 			return names, fmt.Errorf("changing %s: %w", name, err)
 		}
@@ -136,11 +135,15 @@ func joinPatch(vm *unstructured.Unstructured, fleet, secret string, ends time.Ti
 // Limit writes on each member of a pool how long an update waits for a person. 0
 // takes the limit away.
 func (c *Cluster) Limit(ctx context.Context, pool string, limit time.Duration) (int, error) {
-	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool + "," + desk.LabelFleet})
+	var members []string
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool + "," + desk.LabelFleet}, func(o *unstructured.Unstructured) error {
+		members = append(members, o.GetName())
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	if len(list.Items) == 0 {
+	if len(members) == 0 {
 		return 0, fmt.Errorf("pool %q has no desktops in namespace %s that join a fleet: run corral bootc-vdi join first", pool, c.ns)
 	}
 	var value any
@@ -151,13 +154,12 @@ func (c *Cluster) Limit(ctx context.Context, pool string, limit time.Duration) (
 	if err != nil {
 		return 0, err
 	}
-	for i := range list.Items {
-		name := list.Items[i].GetName()
+	for i, name := range members {
 		if _, err := c.dyn.Resource(vms).Namespace(c.ns).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 			return i, fmt.Errorf("changing %s: %w. Run the command again", name, err)
 		}
 	}
-	return len(list.Items), nil
+	return len(members), nil
 }
 
 // UpdateNow says yes in the name of the person who has the desktop, as Corral's
