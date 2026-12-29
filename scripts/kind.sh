@@ -769,12 +769,16 @@ desktop() {
   local POOL=gnome FLEET=gnome IMAGE=$GNOME_IMAGE desk boot OUT=$WORK/desktop
   mkdir -p "$OUT"
   gnome_image
+  # The next image is built beside a desktop that somebody uses, and a runner has 16 GB.
+  # VMs then reserve less than they may use.
+  kubectl -n kubevirt patch kubevirt kubevirt --type merge \
+    -p '{"spec":{"configuration":{"developerConfiguration":{"memoryOvercommit":150}}}}'
   desks_space
   GRACE=8h dashboard
 
   say "A pool of GNOME desktops"
   fleet v1
-  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --disk 20Gi --mem 6G --cpu 3
+  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --disk 20Gi --mem 4G --cpu 3
   follower
 
   say "Ana and Ben work"

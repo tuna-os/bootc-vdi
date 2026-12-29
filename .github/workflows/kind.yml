@@ -94,6 +94,7 @@ jobs:
           free -m
           tail -n 100 "$HOME/.cache/bootc-vdi-kind/dashboard.log"
           kubectl get pods -A -o wide
+          kubectl describe nodes | sed -n '/^Allocated/,/^Events/p'
           kubectl get vm,vmi,pvc,volumesnapshot,vmclone,vmsnapshot,vmrestore,lease -n desks
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
           kubectl -n desks logs -l kubevirt.io=virt-launcher -c guest-console-log --tail=400 --prefix
