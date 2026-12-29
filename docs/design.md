@@ -160,6 +160,16 @@ not move, because the person may have planned with it. If the
 version fails on any desktop of the pool, the controller takes the offer back,
 with its date. The next version starts with a new one.
 
+An admin can also set the hours in which updates of a pool may begin. The controller
+looks at them before it takes a desktop. The `updateSchedule` of the fleet is another
+matter, because the agent goes by it too: a desktop that is started outside it would
+wait for hours, and nobody could get it. So the controller goes by the same rule as the
+agent, and starts no desktop that its agent would leave as it is.
+
+A pool can grow. Corral makes new desktops as clones of the template, so `join` prepares
+the template like the desktops, and marks it with the name of the pool. A template of
+two pools is left alone, because the desktops of the other one would join too.
+
 The controller keeps nothing in memory that it needs: the Lease and the labels of
 the device say where it was, so it can restart at any time.
 
@@ -184,28 +194,34 @@ These do not join. Corral makes them from the image that the fleet has now. When
 the fleet's image changes, Corral builds the new disk first, and the next
 session starts from it. An update then takes no time that anyone sees.
 
-`corral bootc-vdi follow` does this, with the account of the person or pipeline that
-runs it. Who may build images in the namespace of the desktops can run any program in
-there, so the controller does not get that right.
+This is the kind of pool to begin with: people know it from other products, and an
+update cannot go wrong on a desktop that somebody uses.
+
+`corral bootc-vdi follow` does this. It runs once with the account of a person or a
+pipeline, or in the cluster with `--in-cluster`, as a Deployment for each pool. Who may
+build images in the namespace of the desktops can run any program in there and read its
+Secrets. So the controller does not get that right: `follow` has an account of its own,
+which can read fleets in Flight Control and nothing else. Nobody has both.
 
 | | Own desktop | Fresh desktop |
 |---|---|---|
 | Joins Flight Control | Yes, each VM | No, `follow` reads the fleet's image |
 | Update | In the VM, when it is free | The next session |
 | Files of the person | On the VM's own disk | On a home disk of the person |
-| Good for | Developers, office work | Classes, call centres, guests |
+| Good for | People who change their system, such as developers | Everybody else |
 
 Corral gives such a pool home disks with `corral vdi pool create --ephemeral --home-size 20Gi`.
 
 ## How it looks for an admin
 
 ```sh
-corral vdi pool create office --image registry.example.com/desktop:stable --size 25
-corral bootc-vdi join office --fleet office --agent-config agent.yaml
+corral vdi pool create office --image registry.example.com/desktop:2026-12-29 --size 25 \
+  --ephemeral --accounts --home-size 20Gi --allow group:office
+corral bootc-vdi follow office --fleet office --in-cluster
 ```
 
 The first command is Corral's own and builds the disk and the pool. The second is
-this project's plugin. After that, the admin changes the image in the fleet, best
+this project's plugin. For desktops that people keep, it is `join` in place of `follow`. After that, the admin changes the image in the fleet, best
 from Git, as Flight Control intends. The plugin never writes to a fleet.
 
 In the dashboard, the plugin's page **Desktop images** shows for each desktop its
@@ -239,7 +255,8 @@ and the broker gives a desktop to persons only.
 3. **Join.** The credential, the approval by UUID, and `status`, also in
    Corral's dashboard. Built.
 4. **Updates that wait for people.** Built, with a button in Corral.
-5. **Fresh desktops** from the fleet's image, with home disks. Built.
+5. **Fresh desktops** from the fleet's image, with home disks. Built. `scripts/kind.sh
+   desktop` tests it with GNOME, where people have accounts.
 6. **The computers on the desks.** The [image](../client/README.md) starts, shows
    the page and updates with a fleet, in a VM. It has not run on a real PC yet.
 
