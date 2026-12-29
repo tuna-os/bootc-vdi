@@ -69,7 +69,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), followCmd(o), scanCmd(o), cleanCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), hoursCmd(o), followCmd(o), scanCmd(o), cleanCmd(o), uiCmd(o))
 	return c
 }
 
@@ -88,8 +88,11 @@ join puts it into a Secret and adds it to each desktop as a cloud-init disk. The
 image needs the agent and cloud-init. The controller then starts each free
 desktop, lets it in and stops it again.
 
-Run join again after the pool grew. Run it with a new file before the credential
-ends: status warns 30 days before. The new one replaces the old one, and desktops
+The template of the pool gets the same, so desktops that Corral makes later join too.
+If join says that it could not, run it again after the pool grew. A template that you
+use for another pool too is left alone: this one needs its own.
+
+Run join with a new file before the credential ends: status warns 30 days before. The new one replaces the old one, and desktops
 that have joined do not need it.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := os.ReadFile(config)
@@ -110,11 +113,14 @@ that have joined do not need it.`,
 			if err != nil {
 				return err
 			}
-			names, err := cluster.Join(cmd.Context(), args[0], fleet, data, ends)
+			names, why, err := cluster.Join(cmd.Context(), args[0], fleet, data, ends)
 			if err != nil {
 				return err
 			}
 			fmt.Printf("%d desktops can join fleet %s\n", len(names), fleet)
+			if why != "" {
+				fmt.Printf("Desktops that the pool gets later do not join: %s. Run this again then\n", why)
+			}
 			if ends.IsZero() {
 				fmt.Printf("%s has no certificate in it, so nothing will say when it ends\n", config)
 				return nil
@@ -365,6 +371,46 @@ A new limit counts from the next update on: nobody's date comes forward or moves
 				return nil
 			}
 			fmt.Printf("Updates of the %d desktops of %s wait for a person for %s at most. Then the desktop restarts\n", n, args[0], args[1])
+			return nil
+		},
+	}
+}
+
+func hoursCmd(o *options) *cobra.Command {
+	return &cobra.Command{
+		Use: "hours POOL HOURS|any", Args: cobra.ExactArgs(2),
+		Short: `Set when updates of a pool may begin, for example "mon-fri 20:00-06:00 Europe/Berlin"`,
+		Long: `Set when updates of a pool may begin, for example "mon-fri 20:00-06:00 Europe/Berlin".
+
+Without hours, a desktop updates as soon as nobody uses it, also in the middle of
+the day. With them, desktops that nobody uses wait. The days are those on which the
+hours begin. "daily" is each day, and "any" takes the hours away.
+
+These do not wait for the hours: a new desktop that joins, a person who says yes, and
+a desktop whose limit is over. An update that began in the hours may end after them,
+so let them end before people come.`,
+		Example: `  corral bootc-vdi hours office "daily 20:00-06:00 Europe/Berlin"
+  corral bootc-vdi hours office any`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			hours := strings.Join(strings.Fields(args[1]), " ")
+			if hours == "any" {
+				hours = ""
+			} else if _, err := desk.ParseHours(hours); err != nil {
+				return err
+			}
+			cluster, err := o.connect()
+			if err != nil {
+				return err
+			}
+			n, err := cluster.Hours(cmd.Context(), args[0], hours)
+			if err != nil {
+				return err
+			}
+			if hours == "" {
+				fmt.Printf("The %d desktops of %s update at any time when nobody uses them\n", n, args[0])
+				return nil
+			}
+			fmt.Printf("The %d desktops of %s begin to update only %s\n", n, args[0], hours)
 			return nil
 		},
 	}

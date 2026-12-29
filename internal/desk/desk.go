@@ -52,6 +52,10 @@ const (
 	// LabelFleet is on a VM that should be in Flight Control.
 	LabelFleet = "bootc-vdi.corral.dev/fleet"
 
+	// LabelFor is on the template of a pool that joined, and so on its clones: the
+	// pool. LabelFleet on a VM of another pool means nothing then.
+	LabelFor = "bootc-vdi.corral.dev/pool"
+
 	// AnnoCredentialEnds is on the same VM: when the credential of its pool ends.
 	// The controller may not read the Secret that has the credential.
 	AnnoCredentialEnds = "bootc-vdi.corral.dev/credential-ends"
@@ -59,6 +63,10 @@ const (
 	// AnnoLimit is on a VM too: how long an update of its pool waits for a person.
 	// It counts for all VMs of the pool.
 	AnnoLimit = "bootc-vdi.corral.dev/update-within"
+
+	// AnnoHours is on a VM too: the hours when updates of its pool may begin. It
+	// counts for all VMs of the pool.
+	AnnoHours = "bootc-vdi.corral.dev/update-hours"
 
 	// On the device. Only a device with DeviceUpdates=on is in the fleet.
 	DevicePool    = "corral.dev/pool"
@@ -104,7 +112,8 @@ func UpdateMark(until time.Time) string {
 	return until.UTC().Format(time.RFC3339Nano) + " " + Holder + " " + markUpdate
 }
 
-// VM is one member of a pool.
+// VM is one member of a pool that joined. Fleet is empty for one that was made since
+// and was not prepared.
 type VM struct {
 	Name, UID, Pool, Fleet string
 	Assigned               string // a person that Corral assigned without a Lease
@@ -114,6 +123,7 @@ type VM struct {
 	Lease                  *Lease
 	CredentialEnds         time.Time     // zero: not known
 	Limit                  time.Duration // AnnoLimit; 0: none
+	Hours                  string        // AnnoHours; empty: any
 }
 
 // ours means that nobody else starts, stops or gets the desktop: it is reserved, or
@@ -166,7 +176,7 @@ type Cluster interface {
 type Fleets interface {
 	Devices(ctx context.Context, selector string) ([]flightctl.Device, error)
 	Requests(ctx context.Context) ([]flightctl.Request, error)
-	FleetVersion(ctx context.Context, fleet string) (string, error)
+	Fleet(ctx context.Context, fleet string) (flightctl.Fleet, error)
 	Approve(ctx context.Context, request string, labels map[string]string) error
 	SetLabels(ctx context.Context, device string, labels map[string]string) error
 }

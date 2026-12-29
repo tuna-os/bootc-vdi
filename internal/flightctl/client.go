@@ -79,6 +79,10 @@ func (d Device) Pending() bool {
 	return given != "" && given != d.Status.Config.RenderedVersion
 }
 
+// Waits reports a device that has a version to install and has not begun, as when its
+// updateSchedule does not let it.
+func (d Device) Waits() bool { return d.Pending() && d.Status.Updated.Status == "OutOfDate" }
+
 // UpdateError is why the last update failed, or empty.
 func (d Device) UpdateError() string {
 	for _, c := range d.Status.Conditions {
@@ -284,33 +288,51 @@ func (c *Client) Requests(ctx context.Context) ([]Request, error) {
 	return list[Request](ctx, c, "/api/v1/enrollmentrequests", url.Values{})
 }
 
-// FleetVersion is the version of the fleet's template that its devices should
-// run. It is empty for a moment after the fleet was made.
-func (c *Client) FleetVersion(ctx context.Context, fleet string) (string, error) {
-	var f struct {
-		Metadata metadata `json:"metadata"`
-	}
-	if err := c.call(ctx, http.MethodGet, "/api/v1/fleets/"+url.PathEscape(fleet), "", nil, &f); err != nil {
-		return "", err
-	}
-	return f.Metadata.Annotations[annoTemplateVersion], nil
+// Fleet is what we need of a fleet.
+type Fleet struct {
+	// Version is the version of the template that its devices should run. It is
+	// empty for a moment after the fleet was made.
+	Version  string
+	Image    string    // may be empty
+	Schedule *Schedule // nil: its devices may update at any time
 }
 
-// FleetImage is the image that a fleet has now. It is empty when the fleet has none.
-func (c *Client) FleetImage(ctx context.Context, fleet string) (string, error) {
+// Schedule is the updateSchedule of a fleet. Its devices begin an update only for
+// Grace after At, which is a line of cron.
+type Schedule struct {
+	At       string `json:"at"`
+	TimeZone string `json:"timeZone"`
+	Grace    string `json:"startGraceDuration"`
+}
+
+// Fleet reads one fleet.
+func (c *Client) Fleet(ctx context.Context, fleet string) (Fleet, error) {
 	var f struct {
-		Spec struct {
+		Metadata metadata `json:"metadata"`
+		Spec     struct {
 			Template struct {
 				Spec struct {
 					OS struct {
 						Image string `json:"image"`
 					} `json:"os"`
+					Policy struct {
+						Update *Schedule `json:"updateSchedule"`
+					} `json:"updatePolicy"`
 				} `json:"spec"`
 			} `json:"template"`
 		} `json:"spec"`
 	}
-	err := c.call(ctx, http.MethodGet, "/api/v1/fleets/"+url.PathEscape(fleet), "", nil, &f)
-	return f.Spec.Template.Spec.OS.Image, err
+	if err := c.call(ctx, http.MethodGet, "/api/v1/fleets/"+url.PathEscape(fleet), "", nil, &f); err != nil {
+		return Fleet{}, err
+	}
+	spec := f.Spec.Template.Spec
+	return Fleet{f.Metadata.Annotations[annoTemplateVersion], spec.OS.Image, spec.Policy.Update}, nil
+}
+
+// FleetImage is the image that a fleet has now. It is empty when the fleet has none.
+func (c *Client) FleetImage(ctx context.Context, fleet string) (string, error) {
+	f, err := c.Fleet(ctx, fleet)
+	return f.Image, err
 }
 
 // Approve lets a device in with exactly these labels. The labels that the
