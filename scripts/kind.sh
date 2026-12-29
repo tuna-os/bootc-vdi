@@ -331,10 +331,25 @@ credential() {
   desks join "$POOL" --fleet "$FLEET" --agent-config "$WORK/agent.yaml"
   rm -f "$WORK/agent.yaml" "$WORK"/*.key
 }
-# metrics LINE: the controller says so to Prometheus.
+# leader: the Pod of the controller that works. The other one waits.
+leader() {
+  local id
+  id=$(kubectl -n bootc-vdi get lease bootc-vdi -o jsonpath='{.spec.holderIdentity}')
+  [ -n "$id" ] && echo "${id%_*}"
+}
+new_leader() { local now; now=$(leader) && [ "$now" != "$1" ] && [ "$now" = "$2" ]; }
+# crash POD: its controller ends without a goodbye, so its Lease has to run out.
+crash() {
+  docker exec "$CLUSTER-control-plane" sh -euc '
+    pod=$(crictl pods -q --namespace bootc-vdi --name "$1")
+    kill -KILL "$(crictl inspect --output go-template --template "{{.info.pid}}" "$(crictl ps -q --pod "$pod")")"' sh "$1"
+}
+# waiting: the Pods of the controllers that wait.
+waiting() { kubectl -n bootc-vdi get pod -l app.kubernetes.io/name=bootc-vdi -o name | sed 's,^pod/,,' | grep -vxF "$(leader)"; }
+# metrics LINE [POD]: the controller says so to Prometheus.
 metrics() {
-  local pod
-  pod=$(kubectl -n bootc-vdi get pod -l app.kubernetes.io/name=bootc-vdi -o jsonpath='{.items[0].metadata.name}')
+  local pod=${2:-}
+  [ -n "$pod" ] || pod=$(leader)
   grep -qxF "$1" <<<"$(kubectl get --raw "/api/v1/namespaces/bootc-vdi/pods/$pod:9090/proxy/metrics")"
 }
 # lasts DAYS: the controller knows that the credential is good for so long.
@@ -374,6 +389,8 @@ true list kubevirt.io virtualmachines $NS
 true patch flightctl.io devices flightctl
 true update flightctl.io enrollmentrequests/approval flightctl
 true patch - configmaps bootc-vdi bootc-vdi-status
+true update coordination.k8s.io leases bootc-vdi bootc-vdi
+false create coordination.k8s.io leases bootc-vdi
 false get - secrets $NS
 false get - configmaps $NS
 false patch - configmaps bootc-vdi flightctl-ca
@@ -518,7 +535,12 @@ test_all() {
   [ "$(start_code ana "$other")" = 409 ] || fail "Ana can start a desktop that updates"
   until_ok 300 "it runs for the update" running "$other"
   person ana updating "$other"
-  kubectl -n bootc-vdi delete pod --all --wait=false
+  local old next
+  old=$(leader)
+  next=$(waiting)
+  metrics 'bootc_vdi_leader 0' "$next" || fail "two controllers work"
+  crash "$old"
+  until_ok 60 "the controller that waited takes over" new_leader "$old" "$next"
   answering 0
   sleep 60
   held_by "$other" ana || fail "Ana lost the desktop while Flight Control was away"

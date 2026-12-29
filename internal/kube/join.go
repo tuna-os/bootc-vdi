@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 )
@@ -25,11 +27,10 @@ const diskName = "bootc-vdi-join"
 func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []byte, ends time.Time) ([]string, error) {
 	secret := pool + "-bootc-vdi"
 	var members []string
-	patches := map[string][]byte{}
 	// Look at all of them before the first change.
-	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool}, func(o *unstructured.Unstructured) (err error) {
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool}, func(o *unstructured.Unstructured) error {
 		members = append(members, o.GetName())
-		patches[o.GetName()], err = joinPatch(o, fleet, secret, ends)
+		_, err := joinPatch(o, fleet, secret, ends)
 		return err
 	})
 	if err != nil {
@@ -42,13 +43,36 @@ func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []by
 		return nil, err
 	}
 	names := make([]string, 0, len(members))
+	var errs []error
 	for _, name := range members {
-		if _, err := c.dyn.Resource(vms).Namespace(c.ns).Patch(ctx, name, types.JSONPatchType, patches[name], metav1.PatchOptions{}); err != nil {
-			return names, fmt.Errorf("changing %s: %w", name, err)
+		err := c.joinOne(ctx, name, fleet, secret, ends)
+		switch {
+		case err == nil:
+			names = append(names, name)
+		case !apierrors.IsNotFound(err): // deleted since then
+			errs = append(errs, fmt.Errorf("changing %s: %w", name, err))
 		}
-		names = append(names, name)
 	}
-	return names, nil
+	return names, errors.Join(errs...)
+}
+
+// joinOne reads the VM and changes it. KubeVirt and Corral change VMs too: if one
+// of them did so in between, it begins again.
+func (c *Cluster) joinOne(ctx context.Context, name, fleet, secret string, ends time.Time) error {
+	api := c.dyn.Resource(vms).Namespace(c.ns)
+	changed := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsInvalid(err) } // a "test" that fails is "invalid"
+	return retry.OnError(retry.DefaultBackoff, changed, func() error {
+		o, err := api.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		patch, err := joinPatch(o, fleet, secret, ends)
+		if err != nil {
+			return err
+		}
+		_, err = api.Patch(ctx, name, types.JSONPatchType, patch, metav1.PatchOptions{})
+		return err
+	})
 }
 
 // userData puts the agent's configuration where the agent looks for it.

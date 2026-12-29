@@ -11,6 +11,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -82,9 +83,12 @@ func decodeStatus(text string) (Status, error) {
 // the namespace home: at once when they change, and else each minute, so that a
 // reader sees whether the controller works.
 func (c *Cluster) Publisher(home string) func(context.Context, desk.Report) error {
+	var mu sync.Mutex
 	var last desk.Report
 	var at time.Time
 	return func(ctx context.Context, report desk.Report) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if now := c.now(); now.Sub(at) < time.Minute && reflect.DeepEqual(report, last) {
 			return nil
 		}

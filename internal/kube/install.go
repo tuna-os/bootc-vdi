@@ -26,7 +26,7 @@ var (
 
 	byKind = map[string]schema.GroupVersionResource{
 		"Namespace": namespaces, "ConfigMap": configMaps, "ServiceAccount": accounts,
-		"Role": roles, "RoleBinding": bindings, "Deployment": deployments,
+		"Lease": leases, "Role": roles, "RoleBinding": bindings, "Deployment": deployments,
 	}
 )
 
@@ -131,8 +131,9 @@ func (c *Cluster) rolledOut(ctx context.Context, home string) (bool, error) {
 		n, _, _ := unstructured.NestedInt64(o.Object, path...) //nolint:errcheck // another type is no number
 		return n
 	}
-	return number("status", "observedGeneration") >= o.GetGeneration() && number("status", "replicas") == 1 &&
-		number("status", "updatedReplicas") == 1 && number("status", "availableReplicas") == 1, nil
+	want := number("spec", "replicas")
+	return want > 0 && number("status", "observedGeneration") >= o.GetGeneration() && number("status", "replicas") == want &&
+		number("status", "updatedReplicas") == want && number("status", "availableReplicas") == want, nil
 }
 
 // Works reports whether the controller runs, and has looked at the desktops of
