@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -79,5 +81,33 @@ func TestFollow(t *testing.T) {
 	fails, pool.notes = errors.New("killed"), map[string]string{}
 	if err := f.look(ctx, now); !errors.Is(err, context.Canceled) || len(pool.notes) != 0 {
 		t.Errorf("stopped by hand: %v, %v", err, pool.notes)
+	}
+}
+
+func TestFollowInClusterDryRun(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca")
+	if err := os.WriteFile(ca, []byte("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"follow", "office", "--fleet", "f", "-n", "desks", "--ca-file", ca}
+	in := append(slices.Clone(base), "--in-cluster", "--dry-run", "--flightctl-namespace", "fc")
+	got, err := command(t, "", append(slices.Clone(in), "--image", "i@sha256:1")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"image: i@sha256:1\n", "- --every=5m0s\n", "name: bootc-vdi-follow-desks-office\n", "kind: ServiceAccount\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in\n%s", want, got)
+		}
+	}
+	for _, bad := range [][]string{
+		in, // a build that has no image
+		append(slices.Clone(in), "--image", "i", "-n", "labs"),    // two namespaces
+		append(slices.Clone(in), "--image", "i", "--every", "1s"), // too often
+		append(slices.Clone(base), "--dry-run"),                   // it would change something here
+	} {
+		if _, err := command(t, "", bad...); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
 	}
 }

@@ -121,13 +121,23 @@ func (c *Cluster) StopController(ctx context.Context, home string) (bool, error)
 	return false, err
 }
 
+type object struct {
+	resource schema.GroupVersionResource
+	ns, name string
+}
+
+func (c *Cluster) delete(ctx context.Context, all []object) error {
+	for _, o := range all {
+		if err := c.dyn.Resource(o.resource).Namespace(o.ns).Delete(ctx, o.name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("deleting %s %s in namespace %s: %w", o.resource.Resource, o.name, o.ns, err)
+		}
+	}
+	return nil
+}
+
 // Remove deletes the rest of what install made. It leaves the namespaces: other
 // things may be in them.
 func (c *Cluster) Remove(ctx context.Context, home string, spaces []string) error {
-	type object struct {
-		resource schema.GroupVersionResource
-		ns, name string
-	}
 	all := []object{
 		{roles, home, StatusName}, {bindings, home, StatusName},
 		{configMaps, home, StatusName}, {configMaps, home, deploy.CAName}, {accounts, home, deploy.Name},
@@ -136,10 +146,37 @@ func (c *Cluster) Remove(ctx context.Context, home string, spaces []string) erro
 		// The binding last: it is how the next try finds the namespace.
 		all = append(all, object{roles, ns, deploy.Name}, object{bindings, ns, deploy.Name})
 	}
-	for _, o := range all {
-		if err := c.dyn.Resource(o.resource).Namespace(o.ns).Delete(ctx, o.name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting %s %s in namespace %s: %w", o.resource.Resource, o.name, o.ns, err)
-		}
+	return c.delete(ctx, all)
+}
+
+// Follower is what gives one pool the image of its fleet in the cluster.
+type Follower struct{ Name, Pool, Namespace string }
+
+// Followers lists them. One that somebody made by hand has no pool.
+func (c *Cluster) Followers(ctx context.Context, home string) ([]Follower, error) {
+	list, err := c.dyn.Resource(deployments).Namespace(home).List(ctx, metav1.ListOptions{LabelSelector: deploy.LabelApp + "=" + deploy.FollowName})
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	var out []Follower
+	for i := range list.Items {
+		l := list.Items[i].GetLabels()
+		out = append(out, Follower{list.Items[i].GetName(), l[deploy.LabelPool], l[deploy.LabelSpace]})
+	}
+	return out, nil
+}
+
+// RemoveFollowers deletes these, and then the account that all of them have, with its
+// rights in these namespaces.
+func (c *Cluster) RemoveFollowers(ctx context.Context, home string, followers []Follower, spaces []string) error {
+	var all []object
+	for _, f := range followers {
+		all = append(all, object{deployments, home, f.Name})
+	}
+	for _, ns := range spaces {
+		// The binding last: it is how the next try finds the namespace.
+		all = append(all, object{roles, ns, deploy.FollowName}, object{bindings, ns, deploy.FollowName})
+	}
+	all = append(all, object{configMaps, home, deploy.FollowName}, object{accounts, home, deploy.FollowName})
+	return c.delete(ctx, all)
 }

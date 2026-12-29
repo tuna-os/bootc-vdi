@@ -200,3 +200,38 @@ spec: {holderIdentity: ana}
 		t.Error(err)
 	}
 }
+
+func TestRemoveFollowers(t *testing.T) {
+	ctx, c := t.Context(), clusterOf(t, installation+`---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: bootc-vdi-follow-desks-fresh, namespace: home, labels: {app.kubernetes.io/name: bootc-vdi-follow, bootc-vdi.corral.dev/pool: fresh, bootc-vdi.corral.dev/namespace: desks}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: bootc-vdi-follow, namespace: desks}
+subjects: [{kind: ServiceAccount, name: bootc-vdi-follow, namespace: home}]
+`)
+	followers, err := c.Followers(ctx, "home")
+	if err != nil || !slices.Equal(followers, []Follower{{"bootc-vdi-follow-desks-fresh", "fresh", "desks"}}) {
+		t.Fatalf("%v %v", followers, err)
+	}
+	rights, err := c.RightsOf(ctx, "bootc-vdi-follow")
+	if err != nil || !reflect.DeepEqual(rights, map[string][]string{"home": {"desks"}}) {
+		t.Fatalf("%v %v", rights, err)
+	}
+	for range 2 {
+		if err := c.RemoveFollowers(ctx, "home", followers, rights["home"]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left, err := c.Followers(ctx, "home"); err != nil || len(left) > 0 {
+		t.Errorf("%v %v", left, err)
+	}
+	if left, err := c.RightsOf(ctx, "bootc-vdi-follow"); err != nil || len(left) > 0 {
+		t.Errorf("%v %v", left, err)
+	}
+	if left, err := c.Installed(ctx); err != nil || len(left["home"]) != 2 {
+		t.Errorf("the controller lost its rights: %v %v", left, err)
+	}
+}

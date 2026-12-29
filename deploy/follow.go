@@ -1,0 +1,99 @@
+package deploy
+
+import (
+	_ "embed"
+	"errors"
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+//go:embed follow/follow.yaml
+var followFile []byte
+
+const (
+	// FollowName is the name of the account that gives pools the image of their
+	// fleet, of its Roles, and of a label on its Deployments.
+	FollowName = "bootc-vdi-follow"
+	// LabelApp has FollowName, and LabelSpace and LabelPool say for which pool a
+	// Deployment works.
+	LabelApp   = "app.kubernetes.io/name"
+	LabelSpace = "bootc-vdi.corral.dev/namespace"
+	LabelPool  = "bootc-vdi.corral.dev/pool"
+)
+
+// Follow is what a pool that follows its fleet in the cluster needs.
+type Follow struct {
+	Pool, Fleet string
+	Every       string // such as 5m0s
+	Mirror      string // a mirror of ghcr.io for the build; may be empty
+}
+
+// Deployment is the name of the Deployment for a pool.
+func (f Follow) Deployment(namespace string) string {
+	return FollowName + "-" + namespace + "-" + f.Pool
+}
+
+// FollowObjects are the objects that let one pool follow its fleet. o has one
+// namespace of pools.
+func FollowObjects(o Options, f Follow) ([]*unstructured.Unstructured, error) {
+	if err := o.check(); err != nil {
+		return nil, err
+	}
+	if len(o.Namespaces) != 1 || f.Pool == "" || f.Fleet == "" {
+		return nil, errors.New("name one pool, its namespace and its fleet")
+	}
+	raw, err := decode("follow.yaml", followFile)
+	if err != nil {
+		return nil, err
+	}
+	for _, obj := range raw {
+		if obj.GetKind() != "Deployment" {
+			continue
+		}
+		if err := o.fillFollower(obj, f); err != nil {
+			return nil, err
+		}
+	}
+	return o.place(raw)
+}
+
+func (o Options) fillFollower(obj *unstructured.Unstructured, f Follow) error {
+	ns := o.Namespaces[0]
+	labels := map[string]string{LabelApp: FollowName, LabelSpace: ns, LabelPool: f.Pool}
+	obj.SetName(f.Deployment(ns))
+	obj.SetLabels(labels)
+	for _, path := range [][]string{{"spec", "selector", "matchLabels"}, {"spec", "template", "metadata", "labels"}} {
+		if err := unstructured.SetNestedStringMap(obj.Object, labels, path...); err != nil {
+			return err
+		}
+	}
+	at := []string{"spec", "template", "spec", "containers"}
+	containers, _, err := unstructured.NestedSlice(obj.Object, at...)
+	if err != nil {
+		return err
+	}
+	if len(containers) != 1 {
+		return fmt.Errorf("the Deployment has %d containers and not one", len(containers))
+	}
+	c, _ := containers[0].(map[string]any)
+	c["image"] = o.Image
+	c["args"] = []any{
+		"follow", f.Pool, "--fleet=" + f.Fleet, "--every=" + f.Every, "--namespace=" + ns,
+		"--server=https://flightctl-api." + o.Fleets + ".svc.cluster.local:3443",
+		"--ca-file=/etc/flightctl-ca/ca.crt",
+		// Kubernetes makes this token and renews it, as for the controller.
+		"--token-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+	}
+	if f.Mirror != "" {
+		env, _, err := unstructured.NestedSlice(c, "env")
+		if err != nil {
+			return err
+		}
+		c["env"] = append(env, map[string]any{"name": "CORRAL_REGISTRY_MIRROR", "value": f.Mirror})
+	}
+	if err := unstructured.SetNestedSlice(obj.Object, containers, at...); err != nil {
+		return err
+	}
+	return o.stampCA(obj)
+}
