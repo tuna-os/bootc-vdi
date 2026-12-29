@@ -39,7 +39,7 @@ until_ok 30 "the sign-in page answers" curl -fsS -o /dev/null "http://127.0.0.1:
 
 say "The desk PC"
 cp "$here/forward.py" "$here/forward.service" "$work/"
-printf 'SERVER=http://10.0.2.2:%s/#sel=desktops\nIDLE=1\n' "$port" >"$work/corral-client.conf"
+printf 'SERVER=http://10.0.2.2:%s/desk\nIDLE=1\nINSECURE=yes\n' "$port" >"$work/corral-client.conf"
 cat >"$work/Containerfile" <<FILE
 FROM $client
 COPY corral-client.conf /etc/corral-client.conf
