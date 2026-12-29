@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"k8s.io/klog/v2"
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/flightctl"
@@ -111,8 +112,11 @@ that have joined do not need it.`,
 				return err
 			}
 			names, err := cluster.Join(cmd.Context(), args[0], fleet, data, ends)
-			if err != nil {
+			if err != nil && len(names) == 0 {
 				return err
+			}
+			if err != nil {
+				return fmt.Errorf("%d desktops can join now, but not all: %w. Run the command again", len(names), err)
 			}
 			fmt.Printf("%d desktops can join fleet %s\n", len(names), fleet)
 			if ends.IsZero() {
@@ -163,6 +167,12 @@ func runCmd(o *options) *cobra.Command {
 					Ended: func(r *desk.Report, err error) { watch.Round(ns, r, err) },
 				})
 			}
+			klog.SetSlogLogger(log)
+			election, err := o.election()
+			if err != nil {
+				return err
+			}
+			watch.Wait(election.HasLeader)
 			ctx, stop := context.WithCancel(cmd.Context())
 			defer stop()
 			var all sync.WaitGroup
@@ -174,11 +184,18 @@ func runCmd(o *options) *cobra.Command {
 					}
 				})
 			}
-			for _, c := range controllers {
-				all.Go(func() { c.Run(ctx, every) })
-			}
+			err = election.Run(ctx, func(ctx context.Context) {
+				watch.Lead()
+				log.Info("this controller works now")
+				var rounds sync.WaitGroup
+				for _, c := range controllers {
+					rounds.Go(func() { c.Run(ctx, every) })
+				}
+				rounds.Wait()
+			})
+			stop()
 			all.Wait()
-			return listening
+			return errors.Join(listening, err)
 		},
 	}
 	c.Flags().StringVar(&o.fc.Server, "server", os.Getenv("FLIGHTCTL_SERVER"), "Address of Flight Control, https://…")
@@ -190,6 +207,14 @@ func runCmd(o *options) *cobra.Command {
 	c.Flags().StringVar(&listen, "listen", ":9090", "Address for /healthz, /readyz and /metrics. Empty: none")
 	c.Flags().DurationVar(&every, "every", 10*time.Second, "Time between two looks at the desktops")
 	return c
+}
+
+func (o *options) election() (*kube.Election, error) {
+	cluster, err := kube.Connect(o.context, "")
+	if err != nil {
+		return nil, err
+	}
+	return cluster.Election(o.home)
 }
 
 func (o *options) status(ctx context.Context) (map[string]kube.Status, error) {

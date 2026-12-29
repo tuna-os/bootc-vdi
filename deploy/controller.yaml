@@ -52,6 +52,13 @@ metadata:
   name: bootc-vdi-status
   namespace: bootc-vdi
 ---
+# Which of the controllers works. The others wait for it to end.
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: bootc-vdi
+  namespace: bootc-vdi
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -62,6 +69,10 @@ rules:
     resources: [configmaps]
     resourceNames: [bootc-vdi-status]
     verbs: [patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [bootc-vdi]
+    verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -84,8 +95,10 @@ metadata:
   namespace: bootc-vdi
   labels: {app.kubernetes.io/name: bootc-vdi}
 spec:
-  replicas: 1
-  strategy: {type: Recreate} # two at once would let too many desktops update
+  replicas: 2 # one works, and the other takes over within a minute
+  # Not a rolling update: v0.1.0 does not know the Lease, and would work beside a
+  # new one.
+  strategy: {type: Recreate}
   selector:
     matchLabels: {app.kubernetes.io/name: bootc-vdi}
   template:
@@ -93,6 +106,14 @@ spec:
       labels: {app.kubernetes.io/name: bootc-vdi}
     spec:
       serviceAccountName: bootc-vdi
+      affinity: # on two machines, if there are two
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app.kubernetes.io/name: bootc-vdi}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

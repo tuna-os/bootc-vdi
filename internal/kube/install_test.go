@@ -48,8 +48,8 @@ subjects: [{kind: User, name: bootc-vdi}]
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: bootc-vdi, namespace: home, generation: 2}
-spec: {template: {spec: {containers: [{name: controller, args: [run, "--namespace=desks,labs", --parallel=5]}]}}}
-status: {observedGeneration: 2, replicas: 1, updatedReplicas: 1, availableReplicas: 1}
+spec: {replicas: 2, template: {spec: {containers: [{name: controller, args: [run, "--namespace=desks,labs", --parallel=5]}]}}}
+status: {observedGeneration: 2, replicas: 2, updatedReplicas: 2, availableReplicas: 2}
 ---
 apiVersion: v1
 kind: ConfigMap
