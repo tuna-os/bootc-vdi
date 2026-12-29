@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Corral desk USB",
+  "version": "0.1",
+  "description": "Gives the USB devices of this PC to the desktop that is open. Proof of concept.",
+  "content_scripts": [
+    {"matches": ["http://*/*", "https://*/*"], "js": ["bridge.js"], "run_at": "document_idle"}
+  ]
+}

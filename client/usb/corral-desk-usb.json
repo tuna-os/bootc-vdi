@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {"usb": "0c27:*", "to": "pc", "note": "rf IDEAS badge readers: people sign in with them at the PC"},
+    {"usb": "06a8:0043", "to": "desktop", "note": "Topaz signature pad"},
+    {"usb": "05e0:1701", "to": "desktop", "note": "Zebra scanner in serial mode"},
+    {"usb": "0c2e:090a", "to": "desktop", "note": "Honeywell Xenon scanner in serial mode"},
+    {"class": "07", "to": "desktop", "note": "label printers"}
+  ]
+}
