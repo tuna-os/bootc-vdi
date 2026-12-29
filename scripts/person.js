@@ -7,8 +7,10 @@
 //   node person.js URL WHO update VM     # say yes to the update
 //   node person.js URL WHO updating VM   # the page says that it updates, and does not open it
 //   node person.js URL WHO look VM       # open the screen, and close the browser
+//   node person.js URL WHO screen VM     # the same, and keep a picture of the desktop
 //   node person.js URL WHO start VM      # start the desktop again
-//   node person.js URL WHO leave VM      # give the desktop back
+//   node person.js URL WHO leave VM      # give the desktop back. A desktop that keeps
+//                                        # the person's files has no such button
 //
 // It fails, and leaves a picture in $SHOTS, when the page does not let them.
 const path = require('path');
@@ -25,6 +27,16 @@ async function sure(page, button, yes) {
 
 /** The page says so in a message, which goes away by itself. */
 const says = (page, text) => page.locator('.toast', { hasText: text }).waitFor();
+
+/** Runs in the page: how many colours the largest canvas has. */
+function coloursOnScreen() {
+  const [canvas] = [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height);
+  if (!canvas || !canvas.width || !canvas.height) return 0;
+  const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+  const seen = new Set();
+  for (let i = 0; i < data.length; i += 4 * 7) seen.add((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]);
+  return seen.size;
+}
 
 const actions = {
   async get(page, pool) {
@@ -59,6 +71,17 @@ const actions = {
     });
     await page.waitForTimeout(3000);
   },
+  async screen(page, pool, desktop) {
+    await actions.look(page, pool, desktop);
+    // A real desktop has many colours. A black screen and a text console have few.
+    const deadline = Date.now() + 60_000;
+    let colours;
+    while ((colours = await page.evaluate(coloursOnScreen)) < 200) {
+      if (Date.now() > deadline) throw new Error(`the screen shows ${colours} colours only`);
+      await page.waitForTimeout(2000);
+    }
+    await page.screenshot({ path: path.join(process.env.SHOTS || '.', `${who}-screen.png`) });
+  },
   async start(page, pool, desktop) {
     await desktop.getByRole('button', { name: 'Start' }).click();
     await desktop.getByRole('button', { name: 'Connect' }).waitFor({ timeout: 120_000 });
@@ -70,7 +93,7 @@ const actions = {
 };
 
 async function main() {
-  if (!what || !Object.hasOwn(actions, action)) throw new Error('usage: person.js URL WHO get|full|asked|update|updating|look|start|leave NAME');
+  if (!what || !Object.hasOwn(actions, action)) throw new Error('usage: person.js URL WHO get|full|asked|update|updating|look|screen|start|leave NAME');
   const browser = await chromium.launch();
   try {
     // What the proxy in front of Corral sends for a person who signed in.

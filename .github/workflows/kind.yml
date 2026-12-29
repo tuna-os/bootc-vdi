@@ -10,9 +10,11 @@ on:
       - .github/workflows/kind.yml
       - scripts/kind.sh
       - scripts/person.js
+      - scripts/desktop/**
       - "**.go"
       - go.sum
       - Containerfile
+      - Containerfile.follow
       - deploy/**
   pull_request:
     paths: *paths
@@ -26,11 +28,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  kind:
+  part:
     # A pull request from a branch here has the push run already.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: kind-pool, steps: image pool test}
+          - {name: kind-fresh, steps: image fresh}
+          - {name: kind-desktop, steps: desktop}
     env:
       KIND_VERSION: v0.30.0
     steps:
@@ -53,20 +63,27 @@ jobs:
           df -h /
       - name: Cluster with KubeVirt, Flight Control and Corral
         run: scripts/kind.sh up
-      - name: Desktop image
-        run: scripts/kind.sh image
-      - name: Corral makes a pool, and it joins
-        run: scripts/kind.sh pool
-      - name: People come and go while the image changes
-        run: scripts/kind.sh test
-      - name: A pool with a new desktop for each session
-        run: scripts/kind.sh fresh
-      - name: Keep the pictures of the dashboard
-        if: failure()
+      # image: a small image with the agent. pool: Corral makes a pool, and it joins.
+      # test: people come and go while the image changes. fresh: a pool with a new
+      # desktop for each session. desktop: the same with GNOME, accounts and home disks.
+      - name: Desktops
+        env:
+          STEPS: ${{ matrix.steps }}
+        run: |
+          for step in $STEPS; do
+            echo "::group::$step"
+            scripts/kind.sh "$step"
+            echo "::endgroup::"
+          done
+      # The pictures of the GNOME desktops too, and what each of them said.
+      - name: Keep the pictures
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: dashboard
-          path: ~/.cache/bootc-vdi-kind/shots
+          name: ${{ matrix.name }}
+          path: |
+            ~/.cache/bootc-vdi-kind/shots
+            ~/.cache/bootc-vdi-kind/desktop
           if-no-files-found: ignore
       - name: Say what the cluster did
         if: failure()
@@ -81,7 +98,19 @@ jobs:
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
           kubectl -n desks logs -l kubevirt.io=virt-launcher -c guest-console-log --tail=400 --prefix
           kubectl -n bootc-vdi logs deployment/bootc-vdi --tail=300
+          kubectl -n bootc-vdi logs -l app.kubernetes.io/name=bootc-vdi-follow --tail=300 --prefix
           kubectl -n bootc-vdi get configmap bootc-vdi-status -o jsonpath='{.data}'
           XDG_CONFIG_HOME="$HOME/.cache/bootc-vdi-kind/config" "$HOME/.cache/bootc-vdi-kind/bin/flightctl" get devices -o json |
             jq -c '.items[] | {metadata: (.metadata | {name, labels, annotations}), spec, status: (.status | {conditions, config, os, updated, summary, lastSeen})}'
           kubectl -n flightctl logs -l flightctl.service=flightctl-api --tail=80 --prefix
+
+  # scripts/wait-for-checks.sh looks for this name before a release.
+  kind:
+    needs: part
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.part.result }}
+        run: test "$RESULT" = success

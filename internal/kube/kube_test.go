@@ -477,6 +477,11 @@ metadata:
 		len(templates) != 1 || templates[0] != (desk.Template{VM: "p-golden", Image: "img:1"}) {
 		t.Fatalf("%+v %+v %v", desktops, templates, err)
 	}
+	fresh, err := c.Fresh(t.Context())
+	want := desk.State{VM: "p-1", Pool: "p", State: "in use", Image: "img:1", Detail: "the next session gets template p-golden-2"}
+	if err != nil || len(fresh) != 1 || fresh[0] != want {
+		t.Errorf("fresh desktops: %+v %v", fresh, err)
+	}
 	for _, reason := range []string{"no space", ""} {
 		if err := c.NoNewImage(t.Context(), "p-golden", reason); err != nil {
 			t.Fatal(err)

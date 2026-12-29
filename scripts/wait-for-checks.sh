@@ -7,7 +7,7 @@ set -euo pipefail
 head=$(git rev-parse HEAD)
 # The same paths as in .github/workflows/kind.yml.
 code=$(git log -1 --first-parent --format=%H -- .github/workflows/kind.yml scripts/kind.sh scripts/person.js \
-  '*.go' go.sum Containerfile deploy)
+  scripts/desktop '*.go' go.sum Containerfile Containerfile.follow deploy)
 
 # state COMMIT CHECK: passed, failed or waits. A skipped run says nothing.
 state() {

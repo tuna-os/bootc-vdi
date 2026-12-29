@@ -1,0 +1,8 @@
+# The desktop of scripts/kind.sh desktop: a real GNOME image, and a unit with which it
+# says on its serial console what a person would see. kind.sh puts Corral's probe.sh here.
+FROM ghcr.io/tuna-os/yellowfin:gnome@sha256:ae2e68aeb872d74067fd1e9ac8f5da4b5e29933a2e69f53a39e3feefce06a1aa
+COPY probe.sh /usr/libexec/corral-e2e-probe.sh
+COPY corral-e2e-probe.service /usr/lib/systemd/system/
+RUN mkdir -p /usr/lib/systemd/system/graphical.target.wants && \
+    ln -s ../corral-e2e-probe.service /usr/lib/systemd/system/graphical.target.wants/ && \
+    echo 1 >/usr/share/corral-e2e-version

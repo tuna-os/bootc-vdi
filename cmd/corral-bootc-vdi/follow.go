@@ -88,6 +88,7 @@ func (f *follower) look(ctx context.Context, now time.Time) error {
 		return errors.Join(err, f.say(ctx, used, templates, now.UTC().Format("2006-01-02 15:04 UTC")+": "+err.Error()))
 	}
 	f.failed = ""
+	fmt.Printf("Pool %s has %s. A desktop that a person uses gets it when they leave\n", f.pool, image)
 	return f.say(ctx, used, templates, "")
 }
 

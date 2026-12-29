@@ -1,6 +1,9 @@
 package desk
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestNext(t *testing.T) {
 	old, now := Template{"p-golden", "img:1"}, Template{"p-golden-2", "img:2"}
@@ -30,5 +33,22 @@ func TestNext(t *testing.T) {
 		if got != c.want || (err != nil) != c.bad {
 			t.Errorf("%s: %+v, %v", name, got, err)
 		}
+	}
+}
+
+func TestFresh(t *testing.T) {
+	templates := []Template{{VM: "office-golden", Image: "a:1"}, {VM: "office-golden-2", Image: "a:2"}}
+	got := Fresh("office", []Session{
+		{VM: "office-1", Golden: "office-golden-2", MadeFrom: "office-golden-2"},
+		{VM: "office-2", Golden: "office-golden-2", MadeFrom: "office-golden", Taken: true},
+		{VM: "office-3", Golden: "deleted", MadeFrom: "office-golden"},
+	}, templates)
+	want := []State{
+		{VM: "office-1", Pool: "office", State: "free", Image: "a:2"},
+		{VM: "office-2", Pool: "office", State: "in use", Image: "a:1", Detail: "the next session gets a:2"},
+		{VM: "office-3", Pool: "office", State: "free", Image: "a:1", Detail: "the next session gets template deleted"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %+v\nwant %+v", got, want)
 	}
 }

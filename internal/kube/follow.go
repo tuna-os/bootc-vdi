@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -33,6 +34,31 @@ func (c *Cluster) Sessions(ctx context.Context, pool string) ([]desk.Session, []
 		return nil, nil, err
 	}
 	return desktops, templates, nil
+}
+
+// Fresh lists the desktops that are made again for each session, with the image that
+// they have. They are not in Flight Control, so the controller knows nothing of them.
+func (c *Cluster) Fresh(ctx context.Context) ([]desk.State, error) {
+	var pools []string
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelMode + "=ephemeral"}, func(o *unstructured.Unstructured) error {
+		if pool := o.GetLabels()[desk.LabelPool]; pool != "" && !slices.Contains(pools, pool) {
+			pools = append(pools, pool)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(pools)
+	var out []desk.State
+	for _, pool := range pools {
+		desktops, templates, err := c.Sessions(ctx, pool)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, desk.Fresh(pool, desktops, templates)...)
+	}
+	return out, nil
 }
 
 // NoNewImage writes on a template why its pool did not get a new image. An empty

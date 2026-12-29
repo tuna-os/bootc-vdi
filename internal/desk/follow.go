@@ -65,6 +65,30 @@ func Next(pool, image string, desktops []Session, templates []Template) (Step, e
 	return Step{}, nil
 }
 
+// Fresh says what the desktops of such a pool have now, and what the next session gets.
+func Fresh(pool string, desktops []Session, templates []Template) []State {
+	images := map[string]string{}
+	for _, t := range templates {
+		images[t.VM] = t.Image
+	}
+	out := make([]State, 0, len(desktops))
+	for _, d := range desktops {
+		s := State{VM: d.VM, Pool: pool, State: "free", Image: images[d.MadeFrom]}
+		if d.Taken {
+			s.State = "in use"
+		}
+		if d.Golden != d.MadeFrom {
+			next := images[d.Golden]
+			if next == "" {
+				next = "template " + d.Golden
+			}
+			s.Detail = "the next session gets " + next
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 // Built reports the names that Corral gives to the templates of pool.
 func Built(pool, vm string) bool {
 	rest, ok := strings.CutPrefix(vm, pool+"-golden")

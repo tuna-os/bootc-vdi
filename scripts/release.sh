@@ -2,19 +2,22 @@
 # release.sh: what a release has, without its signatures. The release workflow
 # runs it. It needs go and jq, and publishes nothing, so try it at any time:
 #
-#   scripts/release.sh v0.1.0 ghcr.io/tuna-os/bootc-vdi@sha256:... dist
+#   scripts/release.sh v0.1.0 ghcr.io/tuna-os/bootc-vdi@sha256:... \
+#     ghcr.io/tuna-os/bootc-vdi-follow@sha256:... dist
 #
-# corral-bootc-vdi-OS-ARCH      the plugin, which installs exactly that image
+# corral-bootc-vdi-OS-ARCH      the plugin, which installs exactly these images
 # controller.yaml               deploy/, with that image
 # flightctl-role.yaml
 # marketplace-index.json        for corral marketplace add
 # SHA256SUMS
 set -euo pipefail
 
-[ $# = 3 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-tag=$1 image=$2 out=$3
+[ $# = 4 ] || { sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+tag=$1 image=$2 follow=$3 out=$4
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "the tag must be like v1.2.3, not $tag" >&2; exit 2; }
-[[ $image =~ ^[a-z0-9./-]+@sha256:[0-9a-f]{64}$ ]] || { echo "the image must have a digest, not $image" >&2; exit 2; }
+for name in "$image" "$follow"; do
+  [[ $name =~ ^[a-z0-9./-]+@sha256:[0-9a-f]{64}$ ]] || { echo "the image must have a digest, not $name" >&2; exit 2; }
+done
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }
@@ -24,7 +27,7 @@ from=https://github.com/${GITHUB_REPOSITORY:-tuna-os/bootc-vdi}
 for os in linux darwin; do
   for arch in amd64 arm64; do
     CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
-      -ldflags "-s -w -X main.version=${tag#v} -X main.image=$image" \
+      -ldflags "-s -w -X main.version=${tag#v} -X main.image=$image -X main.followImage=$follow" \
       -o "$out/corral-bootc-vdi-$os-$arch" ./cmd/corral-bootc-vdi
   done
 done

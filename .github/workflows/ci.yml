@@ -31,4 +31,4 @@ jobs:
       - run: shellcheck scripts/*.sh client/test.sh client/fleet-test.sh client/vm.sh client/rootfs/usr/bin/corral-client
       - run: scripts/next-release-test.sh
       # The release workflow runs only for a release, so its script is tried here.
-      - run: scripts/release.sh v0.0.0 "example.com/bootc-vdi@sha256:$(printf '%064d' 0)" "$RUNNER_TEMP/release"
+      - run: scripts/release.sh v0.0.0 "example.com/bootc-vdi@sha256:$(printf '%064d' 0)" "example.com/bootc-vdi-follow@sha256:$(printf '%064d' 1)" "$RUNNER_TEMP/release"

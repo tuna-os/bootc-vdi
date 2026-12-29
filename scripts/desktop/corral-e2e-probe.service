@@ -1,0 +1,6 @@
+[Unit]
+Description=Say on the serial console what this desktop has
+After=corral-session.service
+
+[Service]
+ExecStart=/bin/sh /usr/libexec/corral-e2e-probe.sh console

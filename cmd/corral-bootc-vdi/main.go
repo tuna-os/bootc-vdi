@@ -217,9 +217,22 @@ func (o *options) report(ctx context.Context) (kube.Status, error) {
 	}
 	s, ok := all[o.namespaces[0]]
 	if !ok {
-		return s, fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
+		return s, fmt.Errorf("%w for namespace %s", kube.ErrNoController, o.namespaces[0])
 	}
 	return s, s.Broken
+}
+
+// fresh lists the desktops that are made again for each session.
+func (o *options) fresh(ctx context.Context) []desk.State {
+	cluster, err := o.connect()
+	var out []desk.State
+	if err == nil {
+		out, err = cluster.Fresh(ctx)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Warning: desktops that are new for each session are not in this list:", err)
+	}
+	return out
 }
 
 // noNewImages warns of pools that could not follow their fleet. Who may see the
@@ -267,14 +280,17 @@ func statusCmd(o *options) *cobra.Command {
 		Short: "Show the desktops, their image and what they wait for",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.noNewImages(cmd.Context()) // also without a controller
+			fresh := o.fresh(cmd.Context())
 			s, err := o.report(cmd.Context())
-			if err != nil {
+			alone := errors.Is(err, kube.ErrNoController) && len(fresh) > 0
+			if err != nil && !alone {
 				return err
 			}
+			s.Desktops = append(s.Desktops, fresh...)
 			if asJSON {
 				return json.NewEncoder(os.Stdout).Encode(s)
 			}
-			if old := stale(s, time.Now()); old != "" {
+			if old := stale(s, time.Now()); old != "" && !alone {
 				fmt.Fprintln(os.Stderr, old)
 			}
 			for _, cred := range s.Credentials {
