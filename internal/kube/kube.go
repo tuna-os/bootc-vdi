@@ -4,7 +4,6 @@ package kube
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -89,70 +88,74 @@ func toVM(o *unstructured.Unstructured) desk.VM {
 
 // VMs lists the pool members that should be in Flight Control.
 func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
-	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{LabelSelector: desk.LabelFleet + "," + desk.LabelPool})
+	var out []desk.VM
+	stopped := map[string]bool{}
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelFleet + "," + desk.LabelPool}, func(o *unstructured.Unstructured) error {
+		out = append(out, toVM(o))
+		stopped[o.GetName()] = text(o, "status", "printableStatus") == "Stopped"
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	running, err := c.dyn.Resource(instances).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	type instance struct{ phase, uuid string }
+	running := map[string]instance{}
+	err = c.each(ctx, instances, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
+		running[o.GetName()] = instance{text(o, "status", "phase"), text(o, "spec", "domain", "firmware", "uuid")}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	claims, err := c.dyn.Resource(leases).Namespace(c.ns).List(ctx, metav1.ListOptions{})
+	claims := map[string]*desk.Lease{}
+	err = c.each(ctx, leases, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
+		claims[o.GetName()] = toLease(o)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	byName := map[string]*unstructured.Unstructured{}
-	for i := range running.Items {
-		byName[running.Items[i].GetName()] = &running.Items[i]
-	}
-	leaseOf := map[string]*unstructured.Unstructured{}
-	for i := range claims.Items {
-		leaseOf[claims.Items[i].GetName()] = &claims.Items[i]
-	}
-	out := make([]desk.VM, 0, len(list.Items))
-	for i := range list.Items {
-		vm := toVM(&list.Items[i])
+	for i := range out {
+		vm := &out[i]
 		// KubeVirt keeps the instance of a VM that crashed, or that somebody turned
 		// off from the inside, until the next start.
 		ended := true
-		if vmi := byName[vm.Name]; vmi != nil {
-			phase := text(vmi, "status", "phase")
-			vm.Ready, ended = phase == "Running", phase == "Succeeded" || phase == "Failed"
-			vm.BoardUUID = text(vmi, "spec", "domain", "firmware", "uuid")
+		if vmi, ok := running[vm.Name]; ok {
+			vm.Ready, ended = vmi.phase == "Running", vmi.phase == "Succeeded" || vmi.phase == "Failed"
+			vm.BoardUUID = vmi.uuid
 		}
-		vm.Stopped = ended && text(&list.Items[i], "status", "printableStatus") == "Stopped"
-		if l := leaseOf[desk.LeasePrefix+vm.Name]; l != nil {
-			notes := l.GetAnnotations()
-			vm.Lease = &desk.Lease{
-				Holder: text(l, "spec", "holderIdentity"), Version: l.GetResourceVersion(),
-				Ready: notes[desk.AnnoUpdateReady], Now: notes[desk.AnnoUpdateNow],
-				Over: notes[desk.AnnoStoppedAt] != "", Began: notes[desk.AnnoBorrowed] != "",
-				Mark: desk.ParseMark(notes[desk.AnnoMark]),
-			}
-			vm.Lease.By, _ = time.Parse(time.RFC3339, notes[desk.AnnoUpdateBy])              //nolint:errcheck // zero is none
-			vm.Lease.Since, _ = time.Parse(time.RFC3339Nano, text(l, "spec", "acquireTime")) //nolint:errcheck // zero is very old
-		}
-		out = append(out, vm)
+		vm.Stopped = ended && stopped[vm.Name]
+		vm.Lease = claims[desk.LeasePrefix+vm.Name]
 	}
 	return out, nil
+}
+
+func toLease(o *unstructured.Unstructured) *desk.Lease {
+	notes := o.GetAnnotations()
+	l := &desk.Lease{
+		Holder: text(o, "spec", "holderIdentity"), Version: o.GetResourceVersion(),
+		Ready: notes[desk.AnnoUpdateReady], Now: notes[desk.AnnoUpdateNow],
+		Over: notes[desk.AnnoStoppedAt] != "", Began: notes[desk.AnnoBorrowed] != "",
+		Mark: desk.ParseMark(notes[desk.AnnoMark]),
+	}
+	l.By, _ = time.Parse(time.RFC3339, notes[desk.AnnoUpdateBy])              //nolint:errcheck // zero is none
+	l.Since, _ = time.Parse(time.RFC3339Nano, text(o, "spec", "acquireTime")) //nolint:errcheck // zero is very old
+	return l
 }
 
 // UIDs lists all VMs of the namespace, in a pool or not.
 func (c *Cluster) UIDs(ctx context.Context) (map[string]bool, error) {
 	out := map[string]bool{}
-	list, err := c.dyn.Resource(vms).Namespace(c.ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, err
-	}
-	if list.GetContinue() != "" {
-		return nil, errors.New("the list of the VMs is not complete")
-	}
-	for i := range list.Items {
-		uid := string(list.Items[i].GetUID())
+	err := c.each(ctx, vms, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
+		uid := string(o.GetUID())
 		if uid == "" {
-			return nil, fmt.Errorf("the VM %s has no UID", list.Items[i].GetName())
+			return fmt.Errorf("the VM %s has no UID", o.GetName())
 		}
 		out[uid] = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

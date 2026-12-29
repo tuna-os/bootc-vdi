@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -60,6 +61,16 @@ func TestDocuments(t *testing.T) {
 	}
 	if d := desktopsPage(nil, now); d.Kind != "message" {
 		t.Errorf("%+v", d)
+	}
+}
+
+func TestBrokenStatusIsShown(t *testing.T) {
+	all := map[string]kube.Status{
+		"labs":  {Broken: errors.New("the status of labs: cut off")},
+		"desks": {Time: time.Now(), Report: desk.Report{Desktops: []desk.State{{VM: "office-1", Pool: "office", State: "up to date"}}}},
+	}
+	if got := text(t, desktopsPage(all, time.Now())); !strings.Contains(got, "cut off") || !strings.Contains(got, "office-1") {
+		t.Error(got)
 	}
 }
 

@@ -198,7 +198,7 @@ func (o *options) report(ctx context.Context) (kube.Status, error) {
 	if !ok {
 		return s, fmt.Errorf("no controller has looked at namespace %s yet", o.namespaces[0])
 	}
-	return s, nil
+	return s, s.Broken
 }
 
 // noNewImages warns of pools that could not follow their fleet. Who may see the
