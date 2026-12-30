@@ -111,14 +111,18 @@ jobs:
         env:
           REF: ${{ steps.image.outputs.ref }}
           FOLLOW: ${{ steps.image.outputs.follow }}
-        run: scripts/release.sh "$VERSION" "$REF" "$FOLLOW" dist
+        run: |
+          # Corral makes disks with this one. Its tag moves, so images.txt has the digest of today.
+          builder=quay.io/containerdisks/fedora
+          digest=$(docker buildx imagetools inspect "$builder:42" --format '{{json .Manifest}}' | jq -er .digest)
+          scripts/release.sh "$VERSION" "$REF" "$FOLLOW" "$builder@$digest" dist
 
       - name: Sign, and verify before anything is published
         env:
           SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
           signer=(--certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER")
-          for file in dist/corral-bootc-vdi-{linux,darwin}-{amd64,arm64} dist/marketplace-index.json dist/SHA256SUMS; do
+          for file in dist/corral-bootc-vdi-{linux,darwin}-{amd64,arm64} dist/marketplace-index.json dist/images.txt dist/SHA256SUMS; do
             cosign sign-blob --bundle "$file.sigstore.json" "$file"
             cosign verify-blob --bundle "$file.sigstore.json" "${signer[@]}" "$file"
           done

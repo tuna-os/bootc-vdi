@@ -82,7 +82,8 @@ cluster can do the same. Both are settings of the site, and the guide should sho
 
 1. A test that installs all of it in a kind cluster whose nodes reach only a registry inside.
    It finds the names that we forgot, for Linux, without a Windows licence.
-2. The list of images with digests, as a file in each release, made from what that test needed.
+2. The list of images with digests, as a file in each release. `images.txt` has ours and the
+   one that makes the disks. The test of step 1 fails when a pool needs another one.
 3. In Corral: a template VM from a `containerDisk` by digest. It is useful for Linux disks too,
    and CI can test it.
 4. A recipe for the Windows image. **Only when somebody has the licence and runs it.**
