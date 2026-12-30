@@ -23,7 +23,7 @@ image and no licence for one. **Tracks:** [#31](https://github.com/tuna-os/bootc
 |---|---|---|
 | Build | `corral windows create` installs from an ISO, with UEFI, TPM and virtio drivers. Then sysprep, and turn it off | Corral has the first part. Sysprep is by hand |
 | Keep it | A `containerDisk` image: the disk in `/disk/` on an empty base, signed with cosign | By hand |
-| Bring it in | A CDI `DataVolume` with `source.registry` puts it on a PVC, once for each image | **To do**, in Corral: a template VM from a `containerDisk` |
+| Bring it in | `corral create win-2027-01 --kubevirt --import docker://IMAGE@sha256:…` puts it on a volume, once for each image | Exists for Linux, with `--firmware uefi` if the disk needs it. **To do**, in Corral: the TPM and the devices of `corral windows create` for such a disk |
 | A pool | `corral vdi pool create win --from win-2027-01 --ephemeral --size 5` | Exists |
 | A new image | `corral vdi pool update win --from win-2027-02 --try 10m` | Exists. The guest agent must answer, else nobody gets it |
 | Go back | The same command with `--from win-2027-01` | Exists |
@@ -107,7 +107,8 @@ cluster can do the same. Both are settings of the site, and the guide should sho
 2. The list of images with digests, as a file in each release. `images.txt` has ours and the
    one that makes the disks. The test of step 1 fails when a pool needs another one.
 3. In Corral: a template VM from a `containerDisk` by digest. It is useful for Linux disks too,
-   and CI can test it.
+   and CI can test it. **Done for Linux** (Corral #1088). For Windows, `corral windows create`
+   must take such a disk too, because it gives the VM its TPM and its devices.
 4. A recipe for the Windows image. **Only when somebody has the licence and runs it.**
 
 Numbers 1 and 2 help every closed site, so they come before anything for Windows.
