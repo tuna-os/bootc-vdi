@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
@@ -147,13 +148,16 @@ func runCmd(o *options) *cobra.Command {
 	var parallel int
 	var drain bool
 	var timeout, every time.Duration
-	var listen string
+	var listen, id string
 	c := &cobra.Command{
 		Use: "run", Args: cobra.NoArgs,
 		Short: "Run the controller (deploy/ runs this in the cluster)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if parallel < 1 || timeout <= 0 || every <= 0 || len(o.namespaces) == 0 {
 				return errors.New("--parallel, --timeout and --every must be more than 0, and --namespace not empty")
+			}
+			if wrong := validation.IsValidLabelValue(id); len(wrong) > 0 {
+				return fmt.Errorf("--cluster %q: %s", id, wrong[0])
 			}
 			fleets, err := flightctl.New(o.fc)
 			if err != nil {
@@ -168,7 +172,7 @@ func runCmd(o *options) *cobra.Command {
 					return err
 				}
 				controllers = append(controllers, &desk.Controller{
-					Cluster: cluster, Fleets: fleets, Namespace: ns, Parallel: parallel, Timeout: timeout,
+					Cluster: cluster, Fleets: fleets, Namespace: ns, ID: id, Parallel: parallel, Timeout: timeout,
 					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home), Drain: drain,
 					Ended: func(r *desk.Report, err error) { watch.Round(ns, r, err) },
 				})
@@ -207,6 +211,7 @@ func runCmd(o *options) *cobra.Command {
 	c.Flags().StringVar(&o.fc.Server, "server", os.Getenv("FLIGHTCTL_SERVER"), "Address of Flight Control, https://…")
 	c.Flags().StringVar(&o.fc.CAFile, "ca-file", os.Getenv("FLIGHTCTL_CA_FILE"), "Its CA certificate (default: the system's)")
 	c.Flags().StringVar(&o.fc.TokenFile, "token-file", os.Getenv("FLIGHTCTL_TOKEN_FILE"), "File with the token for it")
+	c.Flags().StringVar(&id, "cluster", "", "ID of this cluster, for a Flight Control that more than one cluster uses. install sets it")
 	c.Flags().IntVar(&parallel, "parallel", 2, "Desktops of a pool that may join or update at once")
 	c.Flags().BoolVar(&drain, "drain", false, "Finish what has begun, and begin nothing. uninstall sets this")
 	c.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "Longest time for one update")

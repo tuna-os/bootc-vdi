@@ -640,6 +640,8 @@ test_all() {
   kubectl -n "$NS" delete vm "$broken" --timeout=120s
   until_ok 60 "status names the device of the deleted desktop" left_over "$gone"
   if left_over "$kept" >/dev/null; then fail "status calls Ana's desktop deleted"; fi
+  [ "$(device "$other" | jq -r '.metadata.labels["corral.dev/cluster"]')" = "$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')" ] ||
+    fail "the device of Ana's desktop does not name this cluster"
   desks clean --yes
   [ "$(flightctl get devices -o json | jq -r '.items[].metadata.name')" = "$kept" ] || fail "Flight Control does not have Ana's device alone"
   until_ok 60 "only the device of the deleted desktop is gone" none_left

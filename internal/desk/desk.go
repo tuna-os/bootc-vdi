@@ -75,6 +75,9 @@ const (
 	DeviceVMUID   = "corral.dev/vm-uid"
 	DeviceUpdates = "corral.dev/updates"
 	DeviceFailed  = "corral.dev/failed-version"
+	// DeviceCluster is the cluster of the VM. Two clusters can use one Flight Control,
+	// and have namespaces and VMs with the same names.
+	DeviceCluster = "corral.dev/cluster"
 )
 
 // Lease is the claim on a desktop.
@@ -258,6 +261,8 @@ type Gone struct {
 	VM     string `json:"vm"`
 	UID    string `json:"uid"`
 	Pool   string `json:"pool"`
+	// Cluster is empty when the device does not say which cluster it is from.
+	Cluster string `json:"cluster,omitempty"`
 }
 
 // maxGone keeps the report small enough for a ConfigMap. The next ones show when

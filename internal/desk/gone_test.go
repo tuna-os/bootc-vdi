@@ -76,6 +76,7 @@ func TestForget(t *testing.T) {
 		"device got another VM":       {change: func(_ *world, a *admin) { a.device = device("d", labels("desks", "uid-1")) }, failed: true},
 		"device of other pools":       {change: func(_ *world, a *admin) { a.device = device("d", labels("labs", "uid-9")) }, failed: true},
 		"device without a VM":         {change: func(_ *world, a *admin) { a.device = device("d", labels("desks", "")) }, gone: Gone{Device: "d"}, failed: true},
+		"device of another cluster":   {change: func(_ *world, a *admin) { a.device.Metadata.Labels[DeviceCluster] = "berlin" }, failed: true},
 		"VM is back while it is read": {change: func(w *world, a *admin) { a.onRead = func() { w.vms[0].UID = "uid-9" } }, failed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -92,5 +93,32 @@ func TestForget(t *testing.T) {
 				t.Errorf("removed %v, deleted %v, error %v", removed, a.deleted, err)
 			}
 		})
+	}
+}
+
+// Two clusters use one Flight Control, with the same namespace and names of VMs.
+func TestTwoClusters(t *testing.T) {
+	w, c := newWorld(t, 2)
+	w.rounds(c, 40) // before the controller knew its cluster
+	c.ID = "berlin"
+	// The label of a VM that is here can be wrong. Its device is ours all the same.
+	w.device(w.vm("office-1")).Metadata.Labels[DeviceCluster] = "old-name"
+	w.vms = append(w.vms, &VM{Name: "office-3", UID: "uid-3", Pool: "office", Fleet: "office", Stopped: true})
+	w.rounds(c, 40)
+	for _, vm := range w.vms {
+		if d := w.device(vm); d == nil || d.Metadata.Labels[DeviceCluster] != "berlin" {
+			t.Errorf("the device of %s: %+v", vm.Name, d)
+		}
+	}
+	lost := w.vm("office-2").UID
+	w.vms = append(w.vms[:1], w.vms[2:]...)
+	theirs := func(name, cluster string) *flightctl.Device {
+		return device(name, map[string]string{DeviceSpace: "desks", DeviceVM: "office-1", DeviceVMUID: "uid-of-" + name, DeviceCluster: cluster})
+	}
+	w.devices = append(w.devices, theirs("paris", "paris"), theirs("older", ""))
+	r, err := c.Round(t.Context())
+	want := []Gone{{Device: "dev-" + lost, VM: "office-2", UID: lost, Pool: "office", Cluster: "berlin"}, {Device: "older", VM: "office-1", UID: "uid-of-older"}}
+	if err != nil || !slices.Equal(r.Gone, want) {
+		t.Fatalf("%+v %v", r.Gone, err)
 	}
 }

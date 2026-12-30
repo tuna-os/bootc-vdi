@@ -91,6 +91,11 @@ name all of them again, and also the flags after --.`,
 				}
 			}
 			var err error
+			if cluster != nil {
+				if opts.Cluster, err = cluster.ID(ctx); err != nil {
+					return err
+				}
+			}
 			if opts.Fleets == "" {
 				if opts.Fleets, err = cluster.FindFlightControl(ctx); err != nil {
 					return err

@@ -255,7 +255,9 @@ Their devices stay in Flight Control, because the controller has no right to
 delete a device. `status` shows them as **VM deleted**. `clean` removes them with
 your own account: the sign-in of the `flightctl` command, or `--server` and
 `--token-file`. It asks first. Before it removes a device, it looks again for the
-VM, and it stops if it cannot tell.
+VM, and it stops if it cannot tell. Does [more than one
+cluster](docs/design.md#one-flight-control-for-more-than-one-cluster) use your Flight Control? Then
+update the controller in each of them first.
 
 ## Known vulnerabilities in an image
 

@@ -15,6 +15,7 @@ type Controller struct {
 	Cluster   Cluster
 	Fleets    Fleets
 	Namespace string
+	ID        string        // of the cluster, for the devices; empty: not known
 	Parallel  int           // desktops of a pool that join or update at once
 	Timeout   time.Duration // for one join or one update
 	Now       func() time.Time
@@ -154,6 +155,9 @@ func (c *Controller) Round(ctx context.Context) (*Report, error) {
 		}
 	}
 	var errs []error
+	if err := c.nameCluster(ctx, views); err != nil {
+		errs = append(errs, err)
+	}
 	states := make([]State, 0, len(views))
 	for _, v := range views {
 		v.first = first[v.Pool]
@@ -369,9 +373,11 @@ func (c *Controller) join(ctx context.Context, v view, busy map[string]int) (str
 		if !v.ours() || v.window.schedule != "" {
 			updates = "off" // the agent would wait for the schedule, and the desktop with it
 		}
-		return "let in", v.request.Metadata.Name, c.Fleets.Approve(ctx, v.request.Metadata.Name, map[string]string{
-			DevicePool: v.Pool, DeviceSpace: c.Namespace, DeviceVM: v.Name, DeviceVMUID: v.UID, DeviceUpdates: updates,
-		})
+		labels := map[string]string{DevicePool: v.Pool, DeviceSpace: c.Namespace, DeviceVM: v.Name, DeviceVMUID: v.UID, DeviceUpdates: updates}
+		if c.ID != "" {
+			labels[DeviceCluster] = c.ID
+		}
+		return "let in", v.request.Metadata.Name, c.Fleets.Approve(ctx, v.request.Metadata.Name, labels)
 	}
 	try, ended := v.UID+" "+v.ends.String(), !v.ends.IsZero() && !c.Now().Before(v.ends)
 	switch {
