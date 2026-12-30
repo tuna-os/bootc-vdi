@@ -23,12 +23,19 @@ const (
 	LabelPool  = "bootc-vdi.corral.dev/pool"
 )
 
+// What Corral reads for its builds.
+const (
+	EnvMirror  = "CORRAL_REGISTRY_MIRROR"
+	EnvBuilder = "CORRAL_BOOTC_BUILDER_IMAGE"
+)
+
 // Follow is what a pool that follows its fleet in the cluster needs.
 type Follow struct {
 	Pool, Fleet string
 	Every       string        // such as 5m0s
 	Try         time.Duration // for Corral to start a new image first; 0 does not
 	Mirror      string        // a mirror of ghcr.io for the build; may be empty
+	Builder     string        // the image that makes disks from bootc images; empty is Corral's
 }
 
 // Deployment is the name of the Deployment for a pool.
@@ -90,12 +97,17 @@ func (o Options) fillFollower(obj *unstructured.Unstructured, f Follow) error {
 	if f.Try > 0 {
 		c["args"] = append(c["args"].([]any), "--try="+f.Try.String())
 	}
-	if f.Mirror != "" {
-		env, _, err := unstructured.NestedSlice(c, "env")
-		if err != nil {
-			return err
+	env, _, err := unstructured.NestedSlice(c, "env")
+	if err != nil {
+		return err
+	}
+	for _, e := range []struct{ name, value string }{{EnvMirror, f.Mirror}, {EnvBuilder, f.Builder}} {
+		if e.value != "" {
+			env = append(env, map[string]any{"name": e.name, "value": e.value})
 		}
-		c["env"] = append(env, map[string]any{"name": "CORRAL_REGISTRY_MIRROR", "value": f.Mirror})
+	}
+	if len(env) > 0 {
+		c["env"] = env
 	}
 	if err := unstructured.SetNestedSlice(obj.Object, containers, at...); err != nil {
 		return err

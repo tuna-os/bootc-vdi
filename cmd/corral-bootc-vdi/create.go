@@ -210,9 +210,11 @@ flightctl command.`,
 					return err
 				}
 			}
-			if mirror != "" {
-				if err := os.Setenv("CORRAL_REGISTRY_MIRROR", mirror); err != nil {
-					return err
+			for name, value := range map[string]string{deploy.EnvMirror: mirror, deploy.EnvBuilder: in.builder} {
+				if value != "" {
+					if err := os.Setenv(name, value); err != nil {
+						return err
+					}
 				}
 			}
 			n.fleets = fleets
@@ -228,7 +230,7 @@ flightctl command.`,
 			n.look = func(ctx context.Context) (kube.Pool, error) { return cluster.Pool(ctx, n.pool, n.fleet) }
 			n.follow = func(context.Context) error {
 				in.mirror = mirror
-				return in.install(cmd, deploy.Follow{Pool: n.pool, Fleet: n.fleet, Every: (5 * time.Minute).String(), Mirror: mirror})
+				return in.install(cmd, deploy.Follow{Pool: n.pool, Fleet: n.fleet, Every: (5 * time.Minute).String(), Mirror: mirror, Builder: in.builder})
 			}
 			n.join = func(ctx context.Context) error {
 				data, err := credential(ctx, lasts)
@@ -257,6 +259,7 @@ flightctl command.`,
 	f.String("ssh-key", "", "SSH public key for the desktops (default: ~/.ssh/*.pub)")
 	f.StringVar(&lasts, "expiration", "365d", "How long new desktops can join with the credential")
 	f.StringVar(&mirror, "registry-mirror", "", "Host and port of a mirror of ghcr.io for the builds")
+	f.StringVar(&in.builder, "builder-image", "", builderHelp)
 	f.BoolVar(&skip, "skip-check", false, "Begin although something is missing")
 	f.BoolVar(&in.yes, "yes", false, "Do not ask before it installs something with rights in the cluster")
 	f.StringVar(&in.image, "follow-image", followImage, "With --ephemeral: the image that follows the fleet")

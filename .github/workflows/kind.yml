@@ -41,6 +41,7 @@ jobs:
         include:
           - {name: kind-pool, steps: image pool test}
           - {name: kind-fresh, steps: image fresh}
+          - {name: kind-closed, steps: image closed fresh}
           - {name: kind-desktop, steps: desktop}
     env:
       KIND_VERSION: v0.30.0
@@ -66,7 +67,7 @@ jobs:
         run: scripts/kind.sh up
       # image: a small image with the agent. pool: Corral makes a pool, and it joins.
       # test: people come and go while the image changes. fresh: a pool with a new
-      # desktop for each session. desktop: the same with GNOME, accounts and home disks.
+      # desktop for each session. closed: the cluster has no internet after it. desktop: the same with GNOME, accounts and home disks.
       - name: Desktops
         env:
           STEPS: ${{ matrix.steps }}

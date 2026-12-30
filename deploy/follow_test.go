@@ -11,7 +11,7 @@ func followed(t *testing.T) (Options, Follow) {
 	t.Helper()
 	o := options()
 	o.Home, o.Namespaces, o.Fleets, o.Image = "ctl", []string{"desks"}, "fc", "r/x@sha256:1"
-	return o, Follow{Pool: "office", Fleet: "f", Every: "5m0s", Mirror: "mirror:5000"}
+	return o, Follow{Pool: "office", Fleet: "f", Every: "5m0s", Mirror: "mirror:5000", Builder: "mirror:5000/fedora:42"}
 }
 
 func TestFollowObjects(t *testing.T) {
@@ -37,7 +37,7 @@ func TestFollowObjects(t *testing.T) {
 		}
 		for _, want := range []string{
 			`"args":["follow","office","--fleet=f","--every=5m0s","--namespace=desks","--server=https://flightctl-api.fc.svc.cluster.local:3443"`,
-			`"image":"r/x@sha256:1"`, `{"name":"CORRAL_REGISTRY_MIRROR","value":"mirror:5000"}`, `"serviceAccountName":"bootc-vdi-follow"`, `ca-sha256`,
+			`"image":"r/x@sha256:1"`, `{"name":"CORRAL_REGISTRY_MIRROR","value":"mirror:5000"}`, `{"name":"CORRAL_BOOTC_BUILDER_IMAGE","value":"mirror:5000/fedora:42"}`, `"serviceAccountName":"bootc-vdi-follow"`, `ca-sha256`,
 			`"matchLabels":{"app.kubernetes.io/name":"bootc-vdi-follow","bootc-vdi.corral.dev/namespace":"desks","bootc-vdi.corral.dev/pool":"office"}`,
 		} {
 			if !strings.Contains(string(text), want) {

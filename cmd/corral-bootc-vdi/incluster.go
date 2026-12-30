@@ -17,11 +17,14 @@ import (
 // digest.
 var followImage string
 
+const builderHelp = "Image of the VM that makes the disks, if the cluster cannot get Corral's, quay.io/containerdisks/fedora"
+
 // inCluster has the flags of follow that are for --in-cluster.
 type inCluster struct {
 	o                             *options
 	on, dryRun, yes               bool
 	image, fleets, mirror, caFile string
+	builder                       string
 	wait                          time.Duration
 }
 
@@ -33,12 +36,13 @@ func (in *inCluster) flags(c *cobra.Command) {
 	f.StringVar(&in.image, "image", followImage, "With --in-cluster: the image that runs there")
 	f.StringVar(&in.fleets, "flightctl-namespace", "", "With --in-cluster: namespace of Flight Control (default: where it is found)")
 	f.StringVar(&in.mirror, "registry-mirror", "", "With --in-cluster: host and port of a mirror of ghcr.io for the builds")
+	f.StringVar(&in.builder, "builder-image", "", builderHelp+" (with --in-cluster)")
 	f.DurationVar(&in.wait, "wait", 3*time.Minute, "With --in-cluster: how long to wait until it runs. 0 does not wait")
 	c.MarkFlagsMutuallyExclusive("in-cluster", "server")
 	c.MarkFlagsMutuallyExclusive("in-cluster", "flightctl-config")
 	// The usual check says nothing about a flag that has no use here.
 	c.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		for _, name := range []string{"dry-run", "yes", "image", "flightctl-namespace", "registry-mirror", "wait"} {
+		for _, name := range []string{"dry-run", "yes", "image", "flightctl-namespace", "registry-mirror", "builder-image", "wait"} {
 			if !in.on && cmd.Flags().Changed(name) {
 				return fmt.Errorf("--%s is only for --in-cluster", name)
 			}

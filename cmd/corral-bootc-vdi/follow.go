@@ -193,7 +193,7 @@ or a digest of its own: nobody can see here that a tag has moved.`,
 					every = 5 * time.Minute
 				}
 				in.caFile = account.fc.CAFile
-				return in.install(cmd, deploy.Follow{Pool: args[0], Fleet: fleet, Every: every.String(), Try: try, Mirror: in.mirror})
+				return in.install(cmd, deploy.Follow{Pool: args[0], Fleet: fleet, Every: every.String(), Try: try, Mirror: in.mirror, Builder: in.builder})
 			}
 			cluster, err := o.connect()
 			if err != nil {

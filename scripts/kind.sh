@@ -6,6 +6,7 @@
 #   scripts/kind.sh image   # a bootc desktop image with the agent
 #   scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
 #   scripts/kind.sh test    # people come and go while the image changes
+#   scripts/kind.sh closed  # from here on, the cluster has no internet
 #   scripts/kind.sh fresh   # a pool with a new desktop for each session
 #   scripts/kind.sh desktop # the same with a real desktop: GNOME, accounts and
 #                           # home disks. It makes its own image
@@ -49,6 +50,11 @@ export XDG_CONFIG_HOME=$WORK/config # keeps this sign-in apart from your own
 export CORRAL_PLUGIN_DIR=$WORK/plugins
 PATH=$WORK/bin:$PATH
 mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME" "$CORRAL_PLUGIN_DIR"
+# closed leaves this: the name of our copy.
+if [ -f "$WORK/builder" ]; then
+  CORRAL_BOOTC_BUILDER_IMAGE=$(<"$WORK/builder")
+  export CORRAL_BOOTC_BUILDER_IMAGE
+fi
 
 say() { printf '\n== %s (%ss)\n' "$*" "$SECONDS"; }
 ok() { echo "ok - $*"; }
@@ -746,7 +752,7 @@ follower() {
   docker build -q -t bootc-vdi-follow:dev -f "$ROOT/Containerfile.follow" --build-arg "CORRAL_COMMIT=$CORRAL_COMMIT" "$ROOT"
   kind load docker-image bootc-vdi-follow:dev --name "$CLUSTER"
   desks follow "$POOL" --fleet "$FLEET" --in-cluster --image bootc-vdi-follow:dev --every 1m --try 10m \
-    --registry-mirror "$(registry)" --yes
+    --registry-mirror "$(registry)" ${CORRAL_BOOTC_BUILDER_IMAGE:+--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE"} --yes
 }
 in_log() { grep -qF "$1" <<<"$(kubectl -n bootc-vdi logs "deployment/bootc-vdi-follow-$NS-$POOL")"; }
 follower_rights() {
@@ -831,7 +837,8 @@ fresh() {
   ok "nothing happens until the fleet changes again"
 
   desks create "$POOL" --size 2 --ephemeral --everybody --storage-class csi-hostpath-sc \
-    --follow-image bootc-vdi-follow:dev --registry-mirror "$(registry)" --yes
+    --follow-image bootc-vdi-follow:dev --registry-mirror "$(registry)" \
+    ${CORRAL_BOOTC_BUILDER_IMAGE:+--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE"} --yes
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "create made a desktop again that was there"
   ok "create finds a pool that is complete, and changes no desktop"
 
@@ -958,7 +965,33 @@ has '^note the desktop of ana$' "Ana's file is there with the new image"
 CHECKS
 }
 
+# closed: only our registry is left. What a pool still needs from outside, a step after
+# this finds. Installing without internet is not tried: that was before.
+reaches() { docker exec "$CLUSTER-control-plane" curl -sS -m 10 -o /dev/null "$1"; }
+kind_net() { docker network inspect kind | jq -r '.[0].IPAM.Config[].Subnet | select(contains(":") | not)'; }
+closed() {
+  local reg net node=$CLUSTER-control-plane from=quay.io/containerdisks/fedora:42
+  say "No internet"
+  reg=$(registry)
+  sudo podman pull -q "$from"
+  sudo podman push -q --tls-verify=false "$from" "$reg/containerdisks/fedora:42"
+  docker exec "$node" mkdir -p "/etc/containerd/certs.d/$reg"
+  printf 'server = "http://%s"\n' "$reg" | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$reg/hosts.toml"
+  echo "$reg/containerdisks/fedora:42" >"$WORK/builder"
+  reaches https://quay.io/v2/ || fail "the cluster has no internet before"
+  net=$(kind_net)
+  sudo iptables -I DOCKER-USER -s "$net" ! -d "$net" -j REJECT
+  if reaches https://quay.io/v2/; then fail "the cluster still has internet"; fi
+  reaches "http://$reg/v2/" || fail "the cluster does not reach the registry"
+  ok "the cluster reaches our registry, and not the internet"
+  echo "What the cluster has until now:"
+  docker exec "$node" crictl images -o json | jq -r '.images[] | (.repoTags[0] // "") + " " + (.repoDigests[0] // "")' | sort
+}
+
 down() {
+  local net
+  net=$(kind_net 2>/dev/null) && sudo iptables -D DOCKER-USER -s "$net" ! -d "$net" -j REJECT 2>/dev/null || true
+  rm -f "$WORK/builder"
   kind delete cluster --name "$CLUSTER"
   docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
   sudo sed -i "/ api\.$DOMAIN$/d" /etc/hosts
@@ -972,8 +1005,9 @@ case ${1:-} in
   image) image ;;
   pool) pool ;;
   test) test_all ;;
+  closed) closed ;;
   fresh) fresh ;;
   desktop) desktop ;;
   down) down ;;
-  *) sed -n '2,19s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
