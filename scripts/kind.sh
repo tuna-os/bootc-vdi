@@ -895,7 +895,18 @@ leaves() { # WHO: gives the desktop back on the page, and it is made again.
   until_ok 1200 "the desktop is new for the next person" made_again "$desk" "$uid"
 }
 
+# from_docs BLOCK: runs the commands of docs/backup.md that begin with this comment.
+from_docs() {
+  local commands
+  commands=$(sed -n "/^# $1\$/,/^\`\`\`\$/{/^\`\`\`\$/d;p}" "$ROOT/docs/backup.md")
+  [ -n "$commands" ] || fail "docs/backup.md has no commands to $1"
+  (cd "$OUT" && NS=$NS DISK=$2 CLASS=csi-hostpath-snapclass bash -euo pipefail -c "$commands") || fail "$1"
+}
+disk_of() { kubectl -n "$NS" get pvc -l "corral.dev/vdi-home-pool=$POOL" -o json |
+  jq -r --arg who "$1" '.items[] | select(.metadata.annotations["corral.dev/vdi-home-owner"] == $who) | .metadata.name'; }
+
 desktop() {
+  local disk
   local POOL=gnome FLEET=gnome IMAGE=$GNOME_IMAGE desk boot OUT=$WORK/desktop
   mkdir -p "$OUT"
   gnome_image
@@ -917,13 +928,20 @@ has '^note $' "the home disk is new"
 has '^image-version 1$' "the desktop has the first image"
 CHECKS
   leaves ana
+  disk=$(disk_of ana)
+  from_docs save "$disk"
+  ok "Ana's home disk is saved"
   session ben-first ben <<'CHECKS'
 has '^note $' "Ben does not get the file of Ana"
 hasnt '^person ana$' "Ana has no account on the desktop of Ben"
 CHECKS
   leaves ben
+  vdi home delete "$disk" -y
+  kubectl -n "$NS" wait "pvc/$disk" --for=delete --timeout=2m
+  from_docs "give back" "$disk"
+  ok "Ana's home disk was lost, and is made again from what was saved"
   session ana-again ana <<'CHECKS'
-has '^note the desktop of ana$' "Ana's file is there on a new desktop"
+has '^note the desktop of ana$' "Ana's file is there on a new desktop, from the saved disk"
 CHECKS
 
   say "The image changes while Ana works"

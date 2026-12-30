@@ -76,7 +76,8 @@ storage that breaks and for files that a person deleted.
 - A snapshot during a session is like a computer that lost its power: the file system
   repairs itself, and an open database may not. Take them at night, or after a release.
 - **To give a disk back**, the PVC needs its old name, labels and annotations, and its
-  person must have no desktop at that time.
+  person must have no desktop at that time. [Back up home disks](../backup.md) has the
+  commands.
 - For desktops that people keep, back up the disk of each VM.
 
 ## What is tested
@@ -86,9 +87,10 @@ storage that breaks and for files that a person deleted.
 - A file of Ana is there on her next desktop, which is another VM.
 - It is there after the image of the pool changed.
 - Ben sees neither the file nor the account of Ana.
+- Her disk is deleted and made again from a snapshot, and her file is there.
 
-Not tested: several nodes with shared storage, giving a disk back from a snapshot, and
-that no block of a deleted disk can be read.
+Not tested: several nodes with shared storage, a backup in another place, and that no
+block of a deleted disk can be read.
 
 ## Open
 

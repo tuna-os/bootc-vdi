@@ -127,7 +127,8 @@ The controller has health checks and metrics for Prometheus:
 [docs/observability.md](docs/observability.md) has them, and alerts to begin with.
 
 Where the files of a person are, what a kiosk keeps, and what to back up:
-[docs/adr/0001-user-state.md](docs/adr/0001-user-state.md).
+[docs/adr/0001-user-state.md](docs/adr/0001-user-state.md). To back up what people keep, see
+[docs/backup.md](docs/backup.md).
 
 More than one team? [docs/tenants.md](docs/tenants.md) says how to keep them apart, and where
 to see who changed what.
