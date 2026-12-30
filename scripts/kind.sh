@@ -50,10 +50,12 @@ export XDG_CONFIG_HOME=$WORK/config # keeps this sign-in apart from your own
 export CORRAL_PLUGIN_DIR=$WORK/plugins
 PATH=$WORK/bin:$PATH
 mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME" "$CORRAL_PLUGIN_DIR"
-# closed leaves this: the name of our copy.
+# closed leaves this: the name of our copy, and the CA of our registry.
+CLOSED=()
 if [ -f "$WORK/builder" ]; then
   CORRAL_BOOTC_BUILDER_IMAGE=$(<"$WORK/builder")
-  export CORRAL_BOOTC_BUILDER_IMAGE
+  export CORRAL_BOOTC_BUILDER_IMAGE CORRAL_BOOTC_CA_FILE=$WORK/site/ca.crt
+  CLOSED=(--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE" --registry-ca "$CORRAL_BOOTC_CA_FILE")
 fi
 
 say() { printf '\n== %s (%ss)\n' "$*" "$SECONDS"; }
@@ -74,6 +76,8 @@ until_ok() {
 ip_of() { docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$1"; }
 node_ip() { ip_of "$CLUSTER-control-plane"; }
 registry() { echo "$(ip_of "$REGISTRY"):5000"; }
+# mirror: where the builds get ghcr.io. After closed, it has a certificate of our own CA.
+mirror() { if [ -f "$WORK/builder" ]; then echo "$(ip_of "$REGISTRY-tls"):5000"; else registry; fi; }
 
 kubevirt() {
   local from=https://github.com/kubevirt/kubevirt/releases/download/$KUBEVIRT_VERSION
@@ -478,7 +482,7 @@ desks_space() {
 new_pool() {
   local name=$1 image=$2 size=$3
   shift 3
-  CORRAL_REGISTRY_MIRROR=$(registry) vdi pool create "$name" --image "$image" --size "$size" --everybody \
+  CORRAL_REGISTRY_MIRROR=$(mirror) vdi pool create "$name" --image "$image" --size "$size" --everybody \
     --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" "$@"
 }
 
@@ -498,6 +502,7 @@ spec:
     - to:
         - ipBlock: {cidr: $(node_ip)/32}
         - ipBlock: {cidr: $(ip_of "$REGISTRY")/32}
+        - ipBlock: {cidr: $(mirror | cut -d: -f1)/32}
 YAML
 }
 # ssh_from NAMESPACE VM: whether a Pod in that namespace gets an answer of the VM's port 22.
@@ -534,7 +539,7 @@ create_pool() {
 SH
   chmod +x "$WORK/quick/flightctl"
   PATH=$WORK/quick:$PATH desks create "$POOL" --fleet "$FLEET" --image "$IMAGE:v1" --size 1 --everybody --expiration 1d \
-    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" --registry-mirror "$(registry)"
+    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" --registry-mirror "$(mirror)" "${CLOSED[@]}"
 }
 
 pool() {
@@ -757,14 +762,14 @@ made_from() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.c
 is_from() { [ "$(made_from "$1")" = "$2" ]; }
 template_image() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.corral\.bootc/image}'; }
 is_not_from() { [ -n "$(made_from "$1")" ] && ! is_from "$1" "$2"; }
-follow() { CORRAL_REGISTRY_MIRROR=$(registry) desks follow "$POOL" --fleet "$FLEET" "$@"; }
+follow() { CORRAL_REGISTRY_MIRROR=$(mirror) desks follow "$POOL" --fleet "$FLEET" "$@"; }
 
 # follower: the same, in the cluster and by itself.
 follower() {
   docker build -q -t bootc-vdi-follow:dev -f "$ROOT/Containerfile.follow" --build-arg "CORRAL_COMMIT=$CORRAL_COMMIT" "$ROOT"
   FOLLOWER=$(ours bootc-vdi-follow:dev)
   desks follow "$POOL" --fleet "$FLEET" --in-cluster --image "$FOLLOWER" --every 1m --try 10m \
-    --registry-mirror "$(registry)" ${CORRAL_BOOTC_BUILDER_IMAGE:+--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE"} --yes
+    --registry-mirror "$(mirror)" "${CLOSED[@]}" --yes
 }
 in_log() { grep -qF "$1" <<<"$(kubectl -n bootc-vdi logs "deployment/bootc-vdi-follow-$NS-$POOL")"; }
 follower_rights() {
@@ -849,8 +854,7 @@ fresh() {
   ok "nothing happens until the fleet changes again"
 
   desks create "$POOL" --size 2 --ephemeral --everybody --storage-class csi-hostpath-sc \
-    --follow-image "$FOLLOWER" --registry-mirror "$(registry)" \
-    ${CORRAL_BOOTC_BUILDER_IMAGE:+--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE"} --yes
+    --follow-image "$FOLLOWER" --registry-mirror "$(mirror)" "${CLOSED[@]}" --yes
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "create made a desktop again that was there"
   ok "create finds a pool that is complete, and changes no desktop"
 
@@ -994,6 +998,28 @@ ours() {
   echo "$name@$(<"$WORK/digest")"
 }
 
+# site_registry: the same images once more, with TLS and a certificate of our own CA.
+site_registry() {
+  local dir=$WORK/site name=$REGISTRY-tls ip
+  rm -rf "$dir"
+  mkdir "$dir"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  # Its address is part of the certificate, and it has one only when it runs. So it waits.
+  docker run -d --name "$name" --network kind --volumes-from "$REGISTRY" \
+    -e REGISTRY_HTTP_TLS_CERTIFICATE=/tls.crt -e REGISTRY_HTTP_TLS_KEY=/tls.key --entrypoint sh docker.io/library/registry:2 \
+    -c 'until [ -s /ready ]; do sleep 1; done; exec registry serve /etc/docker/registry/config.yml' >/dev/null
+  ip=$(ip_of "$name")
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Site CA" -keyout "$dir/ca.key" -out "$dir/ca.crt" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=registry" -keyout "$dir/tls.key" -out "$dir/tls.csr" 2>/dev/null
+  openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 \
+    -extfile <(echo "subjectAltName=IP:$ip") -out "$dir/tls.crt" 2>/dev/null
+  docker cp -q "$dir/tls.crt" "$name:/tls.crt"
+  docker cp -q "$dir/tls.key" "$name:/tls.key"
+  docker cp -q "$dir/tls.crt" "$name:/ready"
+  until_ok 60 "a registry has a certificate of our own CA" curl -fsS --noproxy '*' --cacert "$dir/ca.crt" -o /dev/null "https://$ip:5000/v2/"
+  if curl -fsS --noproxy '*' -o /dev/null "https://$ip:5000/v2/" 2>/dev/null; then fail "everybody trusts our CA"; fi
+}
+
 # closed: a new cluster that never had internet. The first one says which images it
 # needs, and they go to our registry. Then all is installed again from there. What this
 # computer does, such as helm and kubectl, still has internet.
@@ -1015,6 +1041,7 @@ closed() {
   export CORRAL_BOOTC_BUILDER_IMAGE=$reg/$builder
   kind delete cluster --name "$CLUSTER"
   cluster
+  site_registry
 
   say "No internet"
   [ "$(registry)" = "$reg" ] || fail "our registry has another address now"
@@ -1042,7 +1069,7 @@ down() {
   net=$(kind_net 2>/dev/null) && sudo iptables -D DOCKER-USER -s "$net" ! -d "$net" -j REJECT 2>/dev/null || true
   rm -f "$WORK/builder"
   kind delete cluster --name "$CLUSTER"
-  docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
+  docker rm -f "$REGISTRY-tls" "$REGISTRY" >/dev/null 2>&1 || true
   sudo sed -i "/ api\.$DOMAIN$/d" /etc/hosts
 }
 

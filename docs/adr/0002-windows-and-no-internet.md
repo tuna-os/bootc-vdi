@@ -71,7 +71,7 @@ The node took all images under their own names from the registry inside, with a 
 setting of containerd. The computer of the administrator still had internet, for helm and
 the YAML of KubeVirt.
 
-**Not tried:** a registry with a certificate of the site, the scan, and the thin client.
+**Not tried:** the scan, and the thin client.
 
 All of this has to come from inside. Names are by digest, so that a copy is the same thing:
 
@@ -80,7 +80,7 @@ All of this has to come from inside. Names are by digest, so that a copy is the 
 | KubeVirt, CDI, the snapshot controller, Flight Control | The cluster | Their own guides say how |
 | Corral, this controller, the follower | The cluster | Yes, name your copy in `install --image` and in the YAML |
 | Images of the desktops: bootc, and the Windows disk | The template, and each update of a bootc desktop | Yes. bootc needs the mirror in `registries.conf` of the image |
-| The image that turns a bootc image into a disk | Making a template | `--builder-image` names your copy, or `CORRAL_BOOTC_BUILDER_IMAGE` for Corral itself. It must trust the certificate of your registry. Corral cannot give it a CA of your own yet: `--registry-mirror` goes around that without TLS, and only for names on ghcr.io |
+| The image that turns a bootc image into a disk | Making a template | `--builder-image` names your copy, or `CORRAL_BOOTC_BUILDER_IMAGE` for Corral itself. `--registry-ca` gives it the CA of your registry. The desktops need that CA in their image, for their own updates |
 | Data of grype | `corral bootc-vdi scan` | Yes, `--grype-db-dir`. It refuses data that is too old |
 | Trust root of Sigstore | `scan --signer-identity`, `corral plugin install` | Corral: `CORRAL_SIGSTORE_TRUSTED_ROOT`. The scan: `--trusted-root` |
 | The thin client, and its updates | The PCs | Yes, a copy of the image. The PCs must know its name |

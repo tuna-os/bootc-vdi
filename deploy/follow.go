@@ -27,6 +27,7 @@ const (
 const (
 	EnvMirror  = "CORRAL_REGISTRY_MIRROR"
 	EnvBuilder = "CORRAL_BOOTC_BUILDER_IMAGE"
+	EnvCA      = "CORRAL_BOOTC_CA_FILE"
 )
 
 // Follow is what a pool that follows its fleet in the cluster needs.
@@ -36,7 +37,15 @@ type Follow struct {
 	Try         time.Duration // for Corral to start a new image first; 0 does not
 	Mirror      string        // a mirror of ghcr.io for the build; may be empty
 	Builder     string        // the image that makes disks from bootc images; empty is Corral's
+	RegistryCA  string        // certificates that the build trusts, in PEM; may be empty
 }
+
+// registryCA is where the Pod has RegistryCA: in an annotation, so that each pool has
+// its own, a new one starts the Pod again, and nothing is left when the pool goes.
+const (
+	registryCANote = "bootc-vdi.corral.dev/registry-ca"
+	registryCADir  = "/etc/registry-ca"
+)
 
 // Deployment is the name of the Deployment for a pool.
 func (f Follow) Deployment(namespace string) string {
@@ -101,7 +110,14 @@ func (o Options) fillFollower(obj *unstructured.Unstructured, f Follow) error {
 	if err != nil {
 		return err
 	}
-	for _, e := range []struct{ name, value string }{{EnvMirror, f.Mirror}, {EnvBuilder, f.Builder}} {
+	caFile := ""
+	if f.RegistryCA != "" {
+		caFile = registryCADir + "/ca.crt"
+		if err := mountCA(obj, c, f.RegistryCA); err != nil {
+			return err
+		}
+	}
+	for _, e := range []struct{ name, value string }{{EnvMirror, f.Mirror}, {EnvBuilder, f.Builder}, {EnvCA, caFile}} {
 		if e.value != "" {
 			env = append(env, map[string]any{"name": e.name, "value": e.value})
 		}
@@ -113,4 +129,27 @@ func (o Options) fillFollower(obj *unstructured.Unstructured, f Follow) error {
 		return err
 	}
 	return o.stampCA(obj)
+}
+
+// mountCA gives container c of the Deployment the certificates as a file.
+func mountCA(obj *unstructured.Unstructured, c map[string]any, ca string) error {
+	if err := unstructured.SetNestedField(obj.Object, ca, "spec", "template", "metadata", "annotations", registryCANote); err != nil {
+		return err
+	}
+	mounts, _, err := unstructured.NestedSlice(c, "volumeMounts")
+	if err != nil {
+		return err
+	}
+	c["volumeMounts"] = append(mounts, map[string]any{"name": "registry-ca", "mountPath": registryCADir, "readOnly": true})
+	at := []string{"spec", "template", "spec", "volumes"}
+	volumes, _, err := unstructured.NestedSlice(obj.Object, at...)
+	if err != nil {
+		return err
+	}
+	return unstructured.SetNestedSlice(obj.Object, append(volumes, map[string]any{
+		"name": "registry-ca",
+		"downwardAPI": map[string]any{"items": []any{map[string]any{
+			"path": "ca.crt", "fieldRef": map[string]any{"fieldPath": "metadata.annotations['" + registryCANote + "']"},
+		}}},
+	}), at...)
 }
