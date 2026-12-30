@@ -814,8 +814,8 @@ fresh() {
   [ "$(kubectl -n "$NS" get vm "$used" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "Cleo's desktop was made again while in use"
   if grep -q "no-such-version" <<<"$(desks status 2>&1 >/dev/null)"; then fail "status still says that a build failed"; fi
   ok "the free desktop has the new image, and Cleo's stays as it is"
-  # A release waits two minutes for the copy of the disk. This storage can need more,
-  # and then Corral says to try again.
+  # A release waits two minutes for the copy of the disk. This storage can need more.
+  # Then the next one goes on with the same copy.
   until_ok 900 "Cleo leaves" vdi unassign "$used"
   is_from "$used" "$new" || fail "Cleo's desktop is from $(made_from "$used")"
   ok "Cleo's desktop has the new image for the next session"
