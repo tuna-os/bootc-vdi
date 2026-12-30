@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -25,8 +26,9 @@ const (
 // Follow is what a pool that follows its fleet in the cluster needs.
 type Follow struct {
 	Pool, Fleet string
-	Every       string // such as 5m0s
-	Mirror      string // a mirror of ghcr.io for the build; may be empty
+	Every       string        // such as 5m0s
+	Try         time.Duration // for Corral to start a new image first; 0 does not
+	Mirror      string        // a mirror of ghcr.io for the build; may be empty
 }
 
 // Deployment is the name of the Deployment for a pool.
@@ -84,6 +86,9 @@ func (o Options) fillFollower(obj *unstructured.Unstructured, f Follow) error {
 		"--ca-file=/etc/flightctl-ca/ca.crt",
 		// Kubernetes makes this token and renews it, as for the controller.
 		"--token-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+	}
+	if f.Try > 0 {
+		c["args"] = append(c["args"].([]any), "--try="+f.Try.String())
 	}
 	if f.Mirror != "" {
 		env, _, err := unstructured.NestedSlice(c, "env")

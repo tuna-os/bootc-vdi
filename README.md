@@ -148,6 +148,10 @@ corral bootc-vdi follow office --fleet office --in-cluster
   makes the free desktops again. One that a person uses changes when they leave.
 - If the build fails, the pool keeps its image and `corral bootc-vdi status` says why.
   `follow` tries that image again after an hour, and another one at once.
+- An image can build and then not start. With `--try 10m`, Corral starts one VM from it
+  first, which nobody can get. If its guest agent does not answer in that time, the pool
+  keeps its image too. The image needs `qemu-guest-agent`. An image that starts and has
+  no working desktop session passes. This needs a Corral newer than 0.10.0.
 - Only the image counts. Other settings of the fleet do not reach these desktops, and
   its `updateSchedule` does not count either: no desktop restarts under a person.
 - Give each image a tag or a digest of its own. `follow` does not see that a tag such as

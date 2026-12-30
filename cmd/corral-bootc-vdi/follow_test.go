@@ -74,6 +74,11 @@ func TestFollow(t *testing.T) {
 		t.Errorf("it builds twice: %v, %v", got, err)
 	}
 
+	f.try = 10 * time.Minute
+	if got, err := look(2 * time.Hour); len(got) != 8 || got[7] != "--try=10m0s" || err != nil {
+		t.Errorf("no try: %v, %v", got, err)
+	}
+
 	// Ctrl-C is no failure of the image.
 	pool.templates = pool.templates[:1]
 	ctx, stop := context.WithCancel(t.Context())
@@ -91,11 +96,11 @@ func TestFollowInClusterDryRun(t *testing.T) {
 	}
 	base := []string{"follow", "office", "--fleet", "f", "-n", "desks", "--ca-file", ca}
 	in := append(slices.Clone(base), "--in-cluster", "--dry-run", "--flightctl-namespace", "fc")
-	got, err := command(t, "", append(slices.Clone(in), "--image", "i@sha256:1")...)
+	got, err := command(t, "", append(slices.Clone(in), "--image", "i@sha256:1", "--try", "10m")...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"image: i@sha256:1\n", "- --every=5m0s\n", "name: bootc-vdi-follow-desks-office\n", "kind: ServiceAccount\n"} {
+	for _, want := range []string{"image: i@sha256:1\n", "- --every=5m0s\n", "- --try=10m0s\n", "name: bootc-vdi-follow-desks-office\n", "kind: ServiceAccount\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no %q in\n%s", want, got)
 		}
@@ -104,7 +109,8 @@ func TestFollowInClusterDryRun(t *testing.T) {
 		in, // a build that has no image
 		append(slices.Clone(in), "--image", "i", "-n", "labs"),    // two namespaces
 		append(slices.Clone(in), "--image", "i", "--every", "1s"), // too often
-		append(slices.Clone(base), "--dry-run"),                   // it would change something here
+		append(slices.Clone(in), "--image", "i", "--try", "1s"),
+		append(slices.Clone(base), "--dry-run"), // it would change something here
 	} {
 		if _, err := command(t, "", bad...); err == nil {
 			t.Errorf("%q: no error", bad)

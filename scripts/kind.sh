@@ -241,7 +241,7 @@ CONF
   cat >"$dir/Containerfile" <<FILE
 FROM $BASE_IMAGE
 RUN dnf -y config-manager --add-repo https://rpm.flightctl.io/flightctl-epel.repo && \\
-    dnf -y install flightctl-agent-$FLIGHTCTL_VERSION flightctl-greenboot-$FLIGHTCTL_VERSION cloud-init && dnf -y clean all && \\
+    dnf -y install flightctl-agent-$FLIGHTCTL_VERSION flightctl-greenboot-$FLIGHTCTL_VERSION cloud-init qemu-guest-agent && dnf -y clean all && \\
     systemctl enable flightctl-agent.service && \\
     ln -s ../cloud-init.target /usr/lib/systemd/system/default.target.wants
 COPY registry.conf /etc/containers/registries.conf.d/50-corral-test.conf
@@ -251,6 +251,10 @@ FILE
   sudo podman build -q -t "$name:v1" "$dir"
   printf 'FROM %s:v1\nRUN echo 2 >/usr/share/corral-version\n' "$name" |
     sudo podman build -q -t "$name:v2" --pull=never -
+  # A version that builds and does not start: it has no init.
+  printf 'FROM %s:v2\nRUN rm /usr/lib/systemd/systemd\n' "$name" |
+    sudo podman build -q -t "$name:broken" --pull=never -
+  sudo podman push -q --tls-verify=false "$name:broken"
   # A version with an old Python package that has known vulnerabilities.
   printf 'Metadata-Version: 2.1\nName: pillow\nVersion: 9.0.0\n' >"$dir/METADATA"
   printf 'FROM %s:v2\nCOPY METADATA /usr/lib/python3.9/site-packages/pillow-9.0.0.dist-info/METADATA\n' "$name" >"$dir/Containerfile.holes"
@@ -732,13 +736,13 @@ made_from() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.c
 is_from() { [ "$(made_from "$1")" = "$2" ]; }
 template_image() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.corral\.bootc/image}'; }
 is_not_from() { [ -n "$(made_from "$1")" ] && ! is_from "$1" "$2"; }
-follow() { CORRAL_REGISTRY_MIRROR=$(registry) desks follow "$POOL" --fleet "$FLEET"; }
+follow() { CORRAL_REGISTRY_MIRROR=$(registry) desks follow "$POOL" --fleet "$FLEET" "$@"; }
 
 # follower: the same, in the cluster and by itself.
 follower() {
   docker build -q -t bootc-vdi-follow:dev -f "$ROOT/Containerfile.follow" --build-arg "CORRAL_COMMIT=$CORRAL_COMMIT" "$ROOT"
   kind load docker-image bootc-vdi-follow:dev --name "$CLUSTER"
-  desks follow "$POOL" --fleet "$FLEET" --in-cluster --image bootc-vdi-follow:dev --every 1m \
+  desks follow "$POOL" --fleet "$FLEET" --in-cluster --image bootc-vdi-follow:dev --every 1m --try 10m \
     --registry-mirror "$(registry)" --yes
 }
 in_log() { grep -qF "$1" <<<"$(kubectl -n bootc-vdi logs "deployment/bootc-vdi-follow-$NS-$POOL")"; }
@@ -790,6 +794,13 @@ fresh() {
   widget bad "the new image failed"
   jq -e '.rows[0][2] == "no new image" and (.rows | length) == 3' >/dev/null <<<"$(desks ui desktops)" || fail "Corral's page: $(desks ui desktops)"
   ok "Corral's screens show it too, without a controller"
+
+  fleet broken
+  if follow --try 5m; then fail "an image that does not start was used"; fi
+  is_from "$free" fresh-golden || fail "the pool changed after an image that does not start"
+  grep -q "did not come up" <<<"$(desks status 2>&1 >/dev/null)" || fail "status does not say that the image does not start: $(desks status 2>&1 >/dev/null)"
+  [ -z "$(kubectl -n "$NS" get vm -l corral.dev/vdi-try -o name)" ] || fail "the VM of the try is left"
+  ok "an image that builds and does not start reaches nobody"
 
   say "The cluster follows the fleet by itself"
   follower
