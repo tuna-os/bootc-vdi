@@ -75,7 +75,11 @@ the YAML of KubeVirt.
 The scan ran in a container with no way out, with its data and the keys of Sigstore as
 files, and found the signature of a copied image.
 
-**Not tried:** the thin client.
+The thin client ran in a VM that reached only a server with a certificate of the site's CA.
+It opened the page after the CA was in its image.
+
+**Not tried:** real sites, with real switches and PCs, and updates of the thin client from a
+registry with such a certificate.
 
 All of this has to come from inside. Names are by digest, so that a copy is the same thing:
 

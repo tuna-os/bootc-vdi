@@ -78,7 +78,7 @@ COPY agent.yaml /etc/flightctl/config.yaml
 ```
 
 Has your server a certificate of your own CA? Add the CA to that image. Then the browser
-trusts it, and so do the agent and the updates:
+trusts it, and a registry with such a certificate works for the updates:
 
 ```dockerfile
 COPY ca.pem /etc/pki/ca-trust/source/anchors/site.pem
