@@ -761,6 +761,12 @@ false create - pods bootc-vdi
 RIGHTS
 }
 
+# widget STATE TEXT: what Corral's widget says of the only pool.
+widget() {
+  jq -e --arg state "$1" --arg text "$2" '.rows | length == 1 and .[0].state == $state and (.[0].value | contains($text))' >/dev/null <<<"$(desks ui pools)" ||
+    fail "Corral's widget: $(desks ui pools)"
+}
+
 # A pool that makes a new desktop for each session has no agent and no controller.
 fresh() {
   local POOL=fresh FLEET=fresh used free uid new
@@ -781,6 +787,9 @@ fresh() {
   is_from "$free" fresh-golden || fail "the pool changed after a build that failed"
   grep -q "no-such-version" <<<"$(desks status 2>&1 >/dev/null)" || fail "status does not say that the build failed"
   ok "a build that fails changes nothing, and status says so"
+  widget bad "the new image failed"
+  jq -e '.rows[0][2] == "no new image" and (.rows | length) == 3' >/dev/null <<<"$(desks ui desktops)" || fail "Corral's page: $(desks ui desktops)"
+  ok "Corral's screens show it too, without a controller"
 
   say "The cluster follows the fleet by itself"
   follower
@@ -800,7 +809,8 @@ fresh() {
   is_from "$used" "$new" || fail "Cleo's desktop is from $(made_from "$used")"
   ok "Cleo's desktop has the new image for the next session"
   [ "$(state "$used")" = free ] && [ "$(image_of "$used")" = "$IMAGE:v2" ] || fail "status does not show the image of $used: $(desks status)"
-  ok "status shows these desktops without a controller"
+  widget ok "2 of 2 up to date"
+  ok "status and Corral's screens show these desktops without a controller"
   uid=$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')
   follow
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the desktop was made again for nothing"

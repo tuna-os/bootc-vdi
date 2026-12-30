@@ -449,6 +449,51 @@ func TestNewCredentialAtNextStart(t *testing.T) {
 	}
 }
 
+func TestFreshPools(t *testing.T) {
+	c := clusterOf(t, `
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: p-1
+  namespace: desks
+  labels: {corral.dev/vdi-pool: p, corral.dev/vdi-mode: ephemeral}
+  annotations: {corral.dev/vdi-golden: golden, corral.dev/vdi-made-from: golden}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: golden, namespace: desks, annotations: {corral.bootc/image: "img:1"}}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: kept-1, namespace: desks, labels: {corral.dev/vdi-pool: kept}}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: p-1
+  namespace: school
+  labels: {corral.dev/vdi-pool: p, corral.dev/vdi-mode: ephemeral}
+  annotations: {corral.dev/vdi-golden: golden, corral.dev/vdi-made-from: golden}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: golden, namespace: school, annotations: {corral.bootc/image: "img:7", bootc-vdi.corral.dev/no-new-image: no space}}
+`)
+	pool := func(image, reason string) []FreshPool {
+		return []FreshPool{{Name: "p", NoImage: reason, Desktops: []desk.State{{VM: "p-1", Pool: "p", State: "free", Image: image}}}}
+	}
+	here, school := pool("img:1", ""), pool("img:7", "no space")
+	got, err := c.FreshPools(t.Context())
+	if want := map[string][]FreshPool{"desks": here}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("one namespace: %+v %v", got, err)
+	}
+	c.ns = ""
+	got, err = c.FreshPools(t.Context())
+	if want := map[string][]FreshPool{"desks": here, "school": school}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("all: %+v %v", got, err)
+	}
+}
+
 func TestSessions(t *testing.T) {
 	c := clusterOf(t, `
 apiVersion: kubevirt.io/v1

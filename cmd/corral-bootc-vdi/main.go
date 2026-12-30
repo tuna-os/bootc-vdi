@@ -487,9 +487,9 @@ so let them end before people come.`,
 // uiCmd prints the documents that Corral draws on its screens.
 func uiCmd(o *options) *cobra.Command {
 	c := &cobra.Command{Use: "ui", Hidden: true, Short: "Print a document for Corral's screens"}
-	for name, draw := range map[string]func(map[string]kube.Status, time.Time) document{"desktops": desktopsPage, "pools": poolsWidget} {
+	for name, draw := range map[string]func(screen, time.Time) document{"desktops": desktopsPage, "pools": poolsWidget} {
 		c.AddCommand(&cobra.Command{Use: name, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-			all, err := o.status(cmd.Context())
+			all, err := o.screen(cmd.Context())
 			if err != nil {
 				return err
 			}

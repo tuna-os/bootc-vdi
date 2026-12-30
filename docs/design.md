@@ -231,6 +231,9 @@ from Git, as Flight Control intends. The plugin never writes to a fleet.
 In the dashboard, the plugin's page **Desktop images** shows for each desktop its
 image and what it waits for, failures first. The controller writes that to a
 ConfigMap, so neither Corral nor its users need an account in Flight Control.
+Pools with a new desktop for each session have no controller. The page and the widget
+read their VMs instead, with the rights that `corral web` has in the cluster. If those are not
+enough, the page says what it does not show.
 
 A deleted VM leaves its device in Flight Control. The controller finds it by the
 UID of the VM in the device's label, and has no right to delete it. An admin does
