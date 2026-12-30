@@ -27,7 +27,7 @@ if [ -n "$planned" ]; then
 fi
 [ -n "$last" ] || { say "there is no release yet, and no notes for one"; exit 0; }
 
-if git diff --quiet "$last" HEAD -- cmd internal deploy go.mod go.sum Containerfile ':!*_test.go'; then
+if git diff --quiet "$last" HEAD -- cmd internal deploy go.mod go.sum Containerfile Containerfile.follow ':!*_test.go'; then
   say "nothing to release since $last"
   exit 0
 fi

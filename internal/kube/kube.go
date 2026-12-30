@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -84,21 +85,40 @@ func toVM(o *unstructured.Unstructured) desk.VM {
 	}
 	vm.CredentialEnds, _ = time.Parse(time.RFC3339, notes[desk.AnnoCredentialEnds]) //nolint:errcheck // zero is not known
 	vm.Limit, _ = time.ParseDuration(notes[desk.AnnoLimit])                         //nolint:errcheck // zero is none
+	vm.Hours = notes[desk.AnnoHours]
 	return vm
 }
 
-// VMs lists the pool members that should be in Flight Control.
+// inFleet reports whether a member of a pool is prepared to join.
+func inFleet(o *unstructured.Unstructured) bool {
+	labels := o.GetLabels()
+	made := labels[desk.LabelFor]
+	return labels[desk.LabelFleet] != "" && labels[desk.LabelMode] != "ephemeral" && (made == "" || made == labels[desk.LabelPool])
+}
+
+// VMs lists the members of the pools that joined. One that joined not, because it was
+// made later, has no fleet.
 func (c *Cluster) VMs(ctx context.Context) ([]desk.VM, error) {
 	var out []desk.VM
-	stopped := map[string]bool{}
-	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelFleet + "," + desk.LabelPool}, func(o *unstructured.Unstructured) error {
-		out = append(out, toVM(o))
+	stopped, joined := map[string]bool{}, map[string]bool{}
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool}, func(o *unstructured.Unstructured) error {
+		if o.GetLabels()[desk.LabelMode] == "ephemeral" {
+			return nil
+		}
+		vm := toVM(o)
+		if inFleet(o) {
+			joined[vm.Pool] = true
+		} else {
+			vm.Fleet = ""
+		}
+		out = append(out, vm)
 		stopped[o.GetName()] = text(o, "status", "printableStatus") == "Stopped"
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	out = slices.DeleteFunc(out, func(vm desk.VM) bool { return !joined[vm.Pool] })
 	type instance struct{ phase, uuid string }
 	running := map[string]instance{}
 	err = c.each(ctx, instances, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {

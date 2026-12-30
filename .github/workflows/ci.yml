@@ -32,7 +32,7 @@ jobs:
       - run: shellcheck scripts/*.sh client/test.sh client/fleet-test.sh client/vm.sh client/rootfs/usr/bin/corral-client
       - run: scripts/next-release-test.sh
       # The release workflow runs only for a release, so its script is tried here.
-      - run: scripts/release.sh v0.0.0 "example.com/bootc-vdi@sha256:$(printf '%064d' 0)" "$RUNNER_TEMP/release"
+      - run: scripts/release.sh v0.0.0 "example.com/bootc-vdi@sha256:$(printf '%064d' 0)" "example.com/bootc-vdi-follow@sha256:$(printf '%064d' 1)" "$RUNNER_TEMP/release"
 
   # The release has arm64 too. Go builds it on amd64, so here it runs once.
   arm64:
@@ -46,3 +46,5 @@ jobs:
       - run: docker build --build-arg VERSION=0.0.0-arm64 --tag controller --file Containerfile .
       - run: docker run --rm controller --version | tee /dev/stderr | grep -F 0.0.0-arm64
       - run: test "$(docker image inspect -f '{{.Architecture}}' controller)" = arm64
+      - run: docker build --build-arg VERSION=0.0.0-arm64 --tag follow --file Containerfile.follow .
+      - run: docker run --rm --entrypoint corral follow vdi pool update --help

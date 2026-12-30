@@ -355,34 +355,34 @@ func TestJoinPatch(t *testing.T) {
 	vm := func(extra string) *unstructured.Unstructured {
 		return load(t, strings.Replace(member, "EXTRA", extra, 1))[0]
 	}
-	got, err := joinPatch(vm(""), "f", "s", time.Time{})
+	got, err := joinPatch(vm(""), "p", "f", "s", time.Time{})
 	if err != nil || !strings.Contains(string(got), `"secretRef":{"name":"s"}`) || !strings.Contains(string(got), `"test","path":"/metadata/resourceVersion","value":"5"`) {
 		t.Errorf("%s %v", got, err)
 	}
-	got, err = joinPatch(vm(", {name: bootc-vdi-join, cloudInitNoCloud: {}}"), "f", "s", time.Time{})
+	got, err = joinPatch(vm(", {name: bootc-vdi-join, cloudInitNoCloud: {}}"), "p", "f", "s", time.Time{})
 	if err != nil || strings.Contains(string(got), "volumes") {
 		t.Errorf("a second disk: %s %v", got, err)
 	}
-	if _, err = joinPatch(vm(", {name: own, cloudInitNoCloud: {}}"), "f", "s", time.Time{}); err == nil {
+	if _, err = joinPatch(vm(", {name: own, cloudInitNoCloud: {}}"), "p", "f", "s", time.Time{}); err == nil {
 		t.Error("two cloud-init disks")
 	}
 	// The end date of the credential, on a VM with annotations and without.
 	ends := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	const add = `{"op":"add","path":"/metadata/annotations/bootc-vdi.corral.dev~1credential-ends","value":"2026-02-03T04:05:06Z"}`
-	if got, err = joinPatch(vm(""), "f", "s", ends); err != nil || !strings.Contains(string(got), `{"op":"add","path":"/metadata/annotations","value":{}},`+add) {
+	if got, err = joinPatch(vm(""), "p", "f", "s", ends); err != nil || !strings.Contains(string(got), `{"op":"add","path":"/metadata/annotations","value":{}},`+add) {
 		t.Errorf("%s %v", got, err)
 	}
 	old := vm("")
 	old.SetAnnotations(map[string]string{desk.AnnoCredentialEnds: "x"})
-	if got, err = joinPatch(old, "f", "s", ends); err != nil || !strings.Contains(string(got), add) || strings.Contains(string(got), `"value":{}}`) {
+	if got, err = joinPatch(old, "p", "f", "s", ends); err != nil || !strings.Contains(string(got), add) || strings.Contains(string(got), `"value":{}}`) {
 		t.Errorf("%s %v", got, err)
 	}
-	if got, err = joinPatch(old, "f", "s", time.Time{}); err != nil || !strings.Contains(string(got), `"remove","path":"/metadata/annotations/bootc-vdi.corral.dev~1credential-ends"`) {
+	if got, err = joinPatch(old, "p", "f", "s", time.Time{}); err != nil || !strings.Contains(string(got), `"remove","path":"/metadata/annotations/bootc-vdi.corral.dev~1credential-ends"`) {
 		t.Errorf("an old date stays: %s %v", got, err)
 	}
 	ephemeral := vm("")
 	ephemeral.SetLabels(map[string]string{desk.LabelMode: "ephemeral"})
-	if _, err = joinPatch(ephemeral, "f", "s", time.Time{}); err == nil {
+	if _, err = joinPatch(ephemeral, "p", "f", "s", time.Time{}); err == nil {
 		t.Error("joined a desktop that is made new each time")
 	}
 }
@@ -477,12 +477,110 @@ metadata:
 		len(templates) != 1 || templates[0] != (desk.Template{VM: "p-golden", Image: "img:1"}) {
 		t.Fatalf("%+v %+v %v", desktops, templates, err)
 	}
+	fresh, err := c.Fresh(t.Context())
+	want := desk.State{VM: "p-1", Pool: "p", State: "in use", Image: "img:1", Detail: "the next session gets template p-golden-2"}
+	if err != nil || len(fresh) != 1 || fresh[0] != want {
+		t.Errorf("fresh desktops: %+v %v", fresh, err)
+	}
 	for _, reason := range []string{"no space", ""} {
 		if err := c.NoNewImage(t.Context(), "p-golden", reason); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := c.WithoutNewImage(t.Context()); err != nil || got["p-golden"] != reason {
 			t.Errorf("%q: %v %v", reason, got, err)
+		}
+	}
+}
+
+const grown = `
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: office-1, namespace: desks, resourceVersion: "1", labels: {corral.dev/vdi-pool: office}}
+spec: {template: {spec: {volumes: [{name: root}], domain: {devices: {disks: [{name: root}]}}}}}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: golden, namespace: desks, resourceVersion: "1"}
+spec: {template: {spec: {volumes: [{name: root}], domain: {devices: {disks: [{name: root}]}}}}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: corral-vdi-pool-office, namespace: desks}
+data: {spec: '{"version":1,"source":{"from":"golden","mode":"persistent"}}'}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: corral-vdi-pool-labs, namespace: desks}
+data: {spec: '{"version":1,"source":{"from":"OTHER","mode":"ephemeral"}}'}
+`
+
+// The desktops that a pool gets later are clones of its template, so join changes that
+// too, if it is known and for this pool alone.
+func TestJoinPreparesTheTemplate(t *testing.T) {
+	joinWith := func(objects string) (*Cluster, string) {
+		t.Helper()
+		c := clusterOf(t, objects)
+		// The fake has no Apply for the Secret, and a patch may not test its version.
+		c.dyn.(*fake.FakeDynamicClient).PrependReactor("patch", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Secret"}}, nil
+		})
+		names, why, err := c.Join(t.Context(), "office", "f", []byte("x: y"), time.Time{})
+		if err != nil || !reflect.DeepEqual(names, []string{"office-1"}) {
+			t.Fatalf("%v %v", names, err)
+		}
+		return c, why
+	}
+	c, why := joinWith(grown)
+	golden, err := c.dyn.Resource(vms).Namespace("desks").Get(t.Context(), "golden", metav1.GetOptions{})
+	if err != nil || why != "" {
+		t.Fatal(why, err)
+	}
+	volumes, _, err := unstructured.NestedSlice(golden.Object, "spec", "template", "spec", "volumes")
+	if l := golden.GetLabels(); err != nil || len(volumes) != 2 || l[desk.LabelFleet] != "f" || l[desk.LabelFor] != "office" {
+		t.Errorf("%v %v %v", l, volumes, err)
+	}
+	if n, err := c.Hours(t.Context(), "office", "daily 20:00-06:00 UTC"); err != nil || n != 1 {
+		t.Errorf("%d %v", n, err)
+	}
+	golden, err = c.dyn.Resource(vms).Namespace("desks").Get(t.Context(), "golden", metav1.GetOptions{})
+	if err != nil || golden.GetAnnotations()[desk.AnnoHours] == "" {
+		t.Errorf("new desktops would not know the hours: %v %v", golden.GetAnnotations(), err)
+	}
+	for name, objects := range map[string]string{
+		"the same template": strings.Replace(grown, "OTHER", "golden", 1),
+		"does not know":     strings.Replace(grown, `"from":"golden",`, "", 1),
+		"was deleted":       strings.Replace(grown, "name: golden", "name: silver", 1),
+	} {
+		if _, why := joinWith(objects); !strings.Contains(why, name) {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+}
+
+// A pool that joined shows also those members that did not. A clone of its template in
+// another pool, and a pool with a new desktop for each session, never join.
+func TestMembersThatDidNotJoin(t *testing.T) {
+	const more = `
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: office-3, namespace: desks, uid: u3, labels: {corral.dev/vdi-pool: office}}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: labs-1, namespace: desks, uid: u4, labels: {corral.dev/vdi-pool: labs, bootc-vdi.corral.dev/fleet: f, bootc-vdi.corral.dev/pool: office}}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: fresh-1, namespace: desks, uid: u5, labels: {corral.dev/vdi-pool: fresh, corral.dev/vdi-mode: ephemeral, bootc-vdi.corral.dev/fleet: f}}
+`
+	got, err := clusterOf(t, strings.TrimSuffix(objects, "\n")+more).VMs(t.Context())
+	if err != nil || len(got) != 3 || got[2].Name != "office-3" && got[2].Fleet != "" {
+		t.Errorf("%+v %v", got, err)
+	}
+	for _, vm := range got {
+		if (vm.Fleet == "") != (vm.Name == "office-3") {
+			t.Errorf("%+v", vm)
 		}
 	}
 }

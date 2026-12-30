@@ -1,0 +1,39 @@
+# What corral bootc-vdi follow --in-cluster runs: this plugin, with Corral, kubectl
+# and virtctl, which build a template and make desktops from it.
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27 AS build
+ARG TARGETOS TARGETARCH VERSION=dev
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd cmd
+COPY deploy deploy
+COPY internal internal
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/plugins/corral-bootc-vdi ./cmd/corral-bootc-vdi
+
+# scripts/kind.sh tests with this commit too.
+ARG CORRAL_COMMIT=b89375cb5b8b605ce64492de8af8f2dccdef0462
+RUN git init -q /corral && cd /corral && \
+    git fetch -q --depth 1 https://github.com/tuna-os/corral "$CORRAL_COMMIT" && git checkout -q FETCH_HEAD && \
+    export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
+    go build -trimpath -ldflags "-s -w" -o /out/bin/corral . && \
+    go build -trimpath -ldflags "-s -w" -tags bootc -o /out/plugins/ ./cmd/corral-bootc ./cmd/corral-vdi
+
+# The checksums are of these versions. Change them together.
+ARG KUBECTL_VERSION=v1.36.1 VIRTCTL_VERSION=v1.8.2
+RUN cd /out/bin && \
+    curl -fsSL --retry 5 -o kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/$TARGETARCH/kubectl" && \
+    curl -fsSL --retry 5 -o virtctl "https://github.com/kubevirt/kubevirt/releases/download/$VIRTCTL_VERSION/virtctl-$VIRTCTL_VERSION-linux-$TARGETARCH" && \
+    case $TARGETARCH in \
+      amd64) kubectl=629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7 virtctl=745f3c58c6a77be65b828e67b6ad930e9039ab293ed5b2bef6d44c8681af5b75 ;; \
+      arm64) kubectl=59f7ee8e477fae658447607dc3c8790ac17a1b016c01c622c12070e969e2d4e7 virtctl=345b29874d3c98801ad022ef3074b21e2b21a386b22a2779997ab7c74c7e6f57 ;; \
+    esac && \
+    printf '%s  kubectl\n%s  virtctl\n' "$kubectl" "$virtctl" | sha256sum -c - && chmod 0755 kubectl virtctl
+
+FROM scratch
+LABEL org.opencontainers.image.source=https://github.com/tuna-os/bootc-vdi
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /out/bin /usr/local/bin
+COPY --from=build /out/plugins /usr/local/lib/corral
+ENV PATH=/usr/local/bin CORRAL_PLUGIN_DIR=/usr/local/lib/corral HOME=/tmp
+USER 65532:65532
+ENTRYPOINT ["/usr/local/lib/corral/corral-bootc-vdi"]

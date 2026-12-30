@@ -132,7 +132,7 @@
     </div>
     <div class="grid">
       <div class="card"><h3>Check an image first</h3><p><code>corral bootc-vdi scan</code> fails if the new image has a serious vulnerability with a fix that the current one does not have. It uses Grype, and misses some things: see its limits in the README.</p></div>
-      <div class="card"><h3>Desktops made new each time</h3><p>For kiosks and labs, a pool can make a new desktop for each session. It takes the fleet's image with <code>corral bootc-vdi follow</code>.</p></div>
+      <div class="card"><h3>Two kinds of pools</h3><p>Begin with a new desktop for each session: a new image comes with the next one, and files are on a home disk that follows the person. For people who change their system, a pool can give each a desktop to keep. That one updates while nobody uses it.</p></div>
     </div>
   </section>
 
@@ -157,7 +157,7 @@
 
   <section id="install" class="steps">
     <h2>Install</h2>
-    <p class="lead">You need KubeVirt with snapshots, Flight Control 1.4 with Kubernetes sign-in in the same cluster, and Corral. Your desktop image needs Flight Control's agent, in the version of your service, and cloud-init.</p>
+    <p class="lead">You need KubeVirt with snapshots, Flight Control 1.4 with Kubernetes sign-in in the same cluster, and a Corral that is newer than 0.10.0.</p>
 
     <h3>1. Install the plugin</h3>
 <pre>corral marketplace add tuna-os \
@@ -167,22 +167,20 @@
 corral plugin info tuna-os/bootc-vdi    # what it may do
 corral plugin install tuna-os/bootc-vdi --accept-permissions</pre>
 
-    <h3>2. Install the controller</h3>
-    <p>Name the namespace of your pools. It shows what the controller may do, and asks.</p>
-<pre>corral bootc-vdi install --namespace corral-vms</pre>
+    <h3>2. Let people get desktops</h3>
+    <p>Start <code>corral web</code> with <code>CORRAL_VDI_BROKER=1</code>, and name the admins in <code>CORRAL_ADMINS</code>. Without the second, everybody is an admin.</p>
 
     <h3>3. Make a fleet in Flight Control with your image</h3>
-    <p>Its selector needs both labels. The second is how updates wait for people.</p>
 <pre>selector:
   matchLabels:
     corral.dev/pool: office
     corral.dev/updates: "on"</pre>
 
-    <h3>4. Make the pool, and let it join</h3>
-<pre>corral vdi pool create office --image registry.example.com/desktop:stable --size 25
-flightctl certificate request --expiration 365d > agent.yaml
-corral bootc-vdi join office --fleet office --agent-config agent.yaml
-rm agent.yaml</pre>
+    <h3>4. Make the pool, and let it follow the fleet</h3>
+<pre>corral vdi pool create office --image registry.example.com/desktop:2026-12-29 --size 25 \
+  --ephemeral --accounts --home-size 20Gi --allow group:office
+corral bootc-vdi follow office --fleet office --in-cluster</pre>
+    <p>Desktops that people keep join Flight Control instead, and need its agent in the image: see the <a href="https://github.com/tuna-os/bootc-vdi#desktops-that-people-keep">README</a>.</p>
 
     <p>After that you only change the fleet. To try all of it on one Linux machine with KVM first, see <code>scripts/kind.sh</code> in the <a href="https://github.com/tuna-os/bootc-vdi#try-it-on-one-machine">README</a>.</p>
   </section>

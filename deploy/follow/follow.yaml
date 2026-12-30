@@ -1,0 +1,188 @@
+# What gives a pool with a new desktop for each session the image of its fleet, in
+# the cluster: corral bootc-vdi follow POOL --fleet FLEET --in-cluster. It has an
+# account of its own. The controller's account cannot build images, and this one
+# cannot change a device.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bootc-vdi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bootc-vdi-follow
+  namespace: bootc-vdi
+---
+# Who has this can run any VM and Pod in the namespace of the pools, and read its
+# Secrets. That is what a build of a template takes. Keep other things out of that
+# namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bootc-vdi-follow
+  namespace: corral-vms
+rules:
+  # The template, the VM that builds its disk, and the desktops made from it.
+  - apiGroups: [kubevirt.io]
+    resources: [virtualmachines]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [kubevirt.io]
+    resources: [virtualmachineinstances]
+    verbs: [get, list, delete]
+  - apiGroups: [subresources.kubevirt.io]
+    resources: [virtualmachines/start, virtualmachines/stop]
+    verbs: [update]
+  - apiGroups: [clone.kubevirt.io]
+    resources: [virtualmachineclones]
+    verbs: [get, list, watch, create, patch, delete]
+  # Their disks.
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [cdi.kubevirt.io]
+    resources: [datavolumes]
+    verbs: [get, list, delete]
+  # The build script, and what it answers.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  # Corral's claims, and its settings of the pool.
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, create, update, patch, delete]
+  # Corral deletes a free desktop with all that it may have made for it. Most
+  # desktops have none of these.
+  - apiGroups: [snapshot.kubevirt.io]
+    resources: [virtualmachinesnapshots, virtualmachinerestores]
+    verbs: [get, list, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, delete]
+  - apiGroups: [""]
+    resources: [services, serviceaccounts]
+    verbs: [get, list, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [delete]
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bootc-vdi-follow
+  namespace: corral-vms
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bootc-vdi-follow
+subjects:
+  - kind: ServiceAccount
+    name: bootc-vdi-follow
+    namespace: bootc-vdi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bootc-vdi-follow
+  namespace: flightctl
+rules:
+  - apiGroups: [flightctl.io]
+    resources: [fleets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bootc-vdi-follow
+  namespace: flightctl
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bootc-vdi-follow
+subjects:
+  - kind: ServiceAccount
+    name: bootc-vdi-follow
+    namespace: bootc-vdi
+---
+# Corral gives kubectl flags, and with those it needs a file: this is the Pod's own
+# account, written out.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bootc-vdi-follow
+  namespace: bootc-vdi
+data:
+  config: |
+    apiVersion: v1
+    kind: Config
+    clusters:
+      - name: here
+        cluster:
+          server: https://kubernetes.default.svc
+          certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    users:
+      - name: here
+        user: {tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token}
+    contexts:
+      - name: here
+        context: {cluster: here, user: here}
+    current-context: here
+---
+# One for each pool.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bootc-vdi-follow
+  namespace: bootc-vdi
+  labels: {app.kubernetes.io/name: bootc-vdi-follow}
+spec:
+  replicas: 1
+  strategy: {type: Recreate} # two would build the same template
+  selector:
+    matchLabels: {app.kubernetes.io/name: bootc-vdi-follow}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: bootc-vdi-follow}
+    spec:
+      serviceAccountName: bootc-vdi-follow
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: follow
+          image: bootc-vdi-follow:dev # build it with Containerfile.follow
+          args: []
+          env:
+            - {name: KUBECONFIG, value: /etc/corral/config}
+            - {name: CORRAL_DEFAULT_BACKEND, value: kubevirt}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: kubeconfig, mountPath: /etc/corral, readOnly: true}
+            - {name: ca, mountPath: /etc/flightctl-ca, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: kubeconfig
+          configMap: {name: bootc-vdi-follow}
+        - name: ca
+          configMap: {name: flightctl-ca}
+        - name: tmp
+          emptyDir: {}

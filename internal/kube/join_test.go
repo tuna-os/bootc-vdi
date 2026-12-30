@@ -57,7 +57,7 @@ func TestJoinWhileOthersChangeTheVM(t *testing.T) {
 			client.PrependReactor("patch", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
 				return true, &unstructured.Unstructured{}, nil
 			})
-			got, err := c.Join(t.Context(), "office", "f", []byte("x"), time.Time{})
+			got, _, err := c.Join(t.Context(), "office", "f", []byte("x"), time.Time{})
 			if strings.Join(got, " ") != test.joined {
 				t.Errorf("joined %q", got)
 			}

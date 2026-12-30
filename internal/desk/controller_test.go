@@ -34,6 +34,11 @@ type world struct {
 	using   map[string]bool   // VMs that a person started
 	past    map[string]bool   // people whose last day has come, by Lease
 	retry   map[string]string // the version that failed on a person's desktop while they were away
+	// schedule is the updateSchedule of the fleet. late has the updates that began when
+	// begin does not let them.
+	schedule *flightctl.Schedule
+	begin    func(time.Time) bool
+	late     []string
 }
 
 // open is Corral's Start for the person who has the desktop. It reads the Lease,
@@ -194,7 +199,9 @@ func (w *world) Devices(_ context.Context, selector string) ([]flightctl.Device,
 func (w *world) Requests(context.Context) ([]flightctl.Request, error) {
 	return slices.Clone(w.asks), nil
 }
-func (w *world) FleetVersion(context.Context, string) (string, error) { return w.version, nil }
+func (w *world) Fleet(context.Context, string) (flightctl.Fleet, error) {
+	return flightctl.Fleet{Version: w.version, Schedule: w.schedule}, nil
+}
 func (w *world) Approve(_ context.Context, name string, labels map[string]string) error {
 	d := &flightctl.Device{}
 	d.Metadata.Name, d.Metadata.Labels, d.Metadata.Annotations = name, labels, map[string]string{}
@@ -211,6 +218,9 @@ func (w *world) Approve(_ context.Context, name string, labels map[string]string
 func (w *world) SetLabels(_ context.Context, name string, labels map[string]string) error {
 	for _, d := range w.devices {
 		if d.Metadata.Name == name {
+			if w.begin != nil && labels[DeviceUpdates] == "on" && !w.begin(w.now) {
+				w.late = append(w.late, name+" "+w.now.String())
+			}
 			for k, v := range labels {
 				d.Metadata.Labels[k] = v
 			}
@@ -258,6 +268,12 @@ func (w *world) live() {
 		given := a["fleet-controller/templateVersion"]
 		if !v.Ready || given == "" || d.Status.Config.RenderedVersion == given {
 			continue
+		}
+		if closedSchedule("office", w.schedule, w.now) != "" {
+			if v.borrowed() {
+				w.retry[v.Name] = given // it goes back like this, and does it later
+			}
+			continue // the agent waits
 		}
 		if (v.taken() || w.using[v.Name]) && w.yes[v.Lease.Version] != given && !w.past[v.Lease.Version] && w.retry[v.Name] != given {
 			w.hit = append(w.hit, fmt.Sprintf("%s of %s: given %s, fleet %s, lease %+v, failed %q, on %s", v.Name, v.Lease.Holder, given, w.version, *v.Lease, d.Metadata.Labels[DeviceFailed], d.Metadata.Labels[DeviceUpdates]))
@@ -760,6 +776,12 @@ func randomDays(t *testing.T, end func(seed uint64, w *world, c *Controller)) {
 		if seed%2 == 1 { // the other half of the pools has no limit
 			w.vms[0].Limit = 40 * time.Minute
 		}
+		switch seed % 5 {
+		case 0:
+			w.vms[1].Hours = "daily 00:30-01:30 UTC"
+		case 1:
+			w.schedule = &flightctl.Schedule{At: "*/50 * * * *", Grace: "20m"}
+		}
 		next := 1
 		for range 200 {
 			v := w.vms[r.IntN(len(w.vms))]
@@ -809,6 +831,7 @@ func randomDays(t *testing.T, end func(seed uint64, w *world, c *Controller)) {
 			}
 			w.rounds(c, 1)
 		}
+		w.vms[1].Hours, w.schedule = "", nil // the hours have come
 		end(seed, w, c)
 	}
 }
@@ -1058,5 +1081,19 @@ func TestCorralsOwnMark(t *testing.T) {
 		if got := ParseMark(text); got != want {
 			t.Errorf("%q: %+v", text, got)
 		}
+	}
+}
+
+// A desktop that was made after join, and has no credential: it says so, and the others
+// go on.
+func TestDesktopWithoutCredential(t *testing.T) {
+	w, c := newWorld(t, 2)
+	w.vms[1].Fleet = ""
+	got := w.rounds(c, 40)
+	if got[0].State != "up to date" || got[1].State != "not joined" || !strings.Contains(got[1].Detail, "join for its pool again") || got[1].Busy {
+		t.Errorf("%+v", got)
+	}
+	if w.vms[1].Lease != nil || !w.vms[1].Stopped {
+		t.Errorf("%+v", w.vms[1])
 	}
 }

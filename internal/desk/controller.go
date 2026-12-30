@@ -44,13 +44,15 @@ const lookAgain = 30 * time.Second
 // view is one desktop with all that is known about it in this round.
 type view struct {
 	VM
-	device  *flightctl.Device
-	request *flightctl.Request
-	version string        // what the fleet wants
-	ends    time.Time     // of the pool's credential
-	limit   time.Duration // of the pool: how long an update waits for a person
-	first   string        // a free desktop that has to run the version before a person's does
-	problem string
+	device    *flightctl.Device
+	request   *flightctl.Request
+	version   string        // what the fleet wants
+	ends      time.Time     // of the pool's credential
+	limit     time.Duration // of the pool: how long an update waits for a person
+	window    window        // whether an update may begin now
+	scheduled bool          // the fleet has an updateSchedule
+	first     string        // a free desktop that has to run the version before a person's does
+	problem   string
 }
 
 func (v view) label(key string) string {
@@ -79,11 +81,15 @@ func (v view) due(now time.Time) bool {
 func (v view) on() bool     { return v.label(DeviceUpdates) == "on" }
 func (v view) failed() bool { return v.version != "" && v.label(DeviceFailed) == v.version }
 
+// missed means that the schedule of the fleet closed before the desktop could install
+// what it was given.
+func (v view) missed() bool { return v.device.Waits() && v.scheduled }
+
 // busy is State.Busy. A desktop that failed stays reserved without us, and one
 // with a problem waits for an admin.
 func (v view) busy() bool {
 	switch {
-	case v.problem != "":
+	case v.problem != "" || v.Fleet == "":
 		return false
 	case v.borrowed():
 		return true
@@ -226,18 +232,24 @@ func (c *Controller) observe(ctx context.Context, vms []VM) ([]view, *Report, er
 	for _, cred := range credentials(vms) {
 		ends[cred.Pool] = cred.Ends
 	}
-	versions := map[string]string{}
-	views, limit := make([]view, 0, len(vms)), limits(vms)
+	fleets := map[string]flightctl.Fleet{}
+	views, limit, closed := make([]view, 0, len(vms)), limits(vms), closedHours(vms, c.Now())
 	for _, vm := range vms {
 		v := view{VM: vm, ends: ends[vm.Pool], limit: limit[vm.Pool]}
-		if _, ok := versions[vm.Fleet]; !ok {
-			version, err := c.Fleets.FleetVersion(ctx, vm.Fleet)
+		if vm.Fleet == "" {
+			views = append(views, v)
+			continue
+		}
+		if _, ok := fleets[vm.Fleet]; !ok {
+			fleet, err := c.Fleets.Fleet(ctx, vm.Fleet)
 			if err != nil && !errors.Is(err, flightctl.ErrNotFound) {
 				return nil, nil, fmt.Errorf("reading fleet %s: %w", vm.Fleet, err)
 			}
-			versions[vm.Fleet] = version
+			fleets[vm.Fleet] = fleet
 		}
-		v.version = versions[vm.Fleet]
+		v.version = fleets[vm.Fleet].Version
+		v.window = window{hours: closed[vm.Pool], schedule: closedSchedule(vm.Fleet, fleets[vm.Fleet].Schedule, c.Now())}
+		v.scheduled = fleets[vm.Fleet].Schedule != nil
 		var pending []*flightctl.Request
 		for i := range requests {
 			if requests[i].Pending() && sameUUID(requests[i].BoardUUID(), vm.BoardUUID) {
@@ -270,6 +282,8 @@ func (c *Controller) observe(ctx context.Context, vms []VM) ([]view, *Report, er
 
 func (c *Controller) step(ctx context.Context, v view, busy map[string]int, broken map[string]string) (string, string, error) {
 	switch {
+	case v.Fleet == "":
+		return "not joined", "it is new and has no credential: run corral bootc-vdi join for its pool again", nil
 	case v.problem != "":
 		return "problem", v.problem, nil
 	case v.borrowed() && !v.Lease.Began:
@@ -311,6 +325,8 @@ func (c *Controller) take(ctx context.Context, v view, busy map[string]int, stat
 func (c *Controller) borrow(ctx context.Context, v view, busy map[string]int) (string, string, error) {
 	const state = "update waits"
 	switch {
+	case !v.window.open():
+		return state, v.window.why(), nil
 	case v.first != "":
 		return state, "for " + v.first + " to try the version", nil
 	case busy[v.Pool] >= max(c.Parallel, 1):
@@ -350,8 +366,8 @@ func (c *Controller) join(ctx context.Context, v view, busy map[string]int) (str
 	}
 	if v.request != nil && v.Ready && (v.ours() || v.taken()) && !c.Drain {
 		updates := "on" // take the fleet's version now, before a person gets it
-		if !v.ours() {
-			updates = "off"
+		if !v.ours() || v.window.schedule != "" {
+			updates = "off" // the agent would wait for the schedule, and the desktop with it
 		}
 		return "let in", v.request.Metadata.Name, c.Fleets.Approve(ctx, v.request.Metadata.Name, map[string]string{
 			DevicePool: v.Pool, DeviceSpace: c.Namespace, DeviceVM: v.Name, DeviceVMUID: v.UID, DeviceUpdates: updates,
@@ -410,6 +426,11 @@ func (c *Controller) finish(ctx context.Context, v view) (string, string, error)
 	if v.device.TemplateVersion() != v.version || c.Now().Sub(c.began[key]) < staleError {
 		why = "" // it can be an older version's
 	}
+	if why == "" && c.timedOut(v) && v.window.schedule != "" && v.device.Waits() {
+		// It was too slow for the schedule of the fleet. The version is not bad.
+		delete(c.began, key)
+		return "update waits", v.window.schedule, c.Fleets.SetLabels(ctx, name, map[string]string{DeviceUpdates: "off"})
+	}
 	if why == "" && c.timedOut(v) {
 		why = "it did not finish in " + c.Timeout.String()
 	}
@@ -446,7 +467,7 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 			return "failed", "", c.Cluster.Offer(ctx, v.VM, "", time.Time{}) // nobody should want it
 		}
 		return "failed", "version " + v.version + ": change the fleet to go on", nil
-	case v.device.TemplateVersion() == v.version:
+	case v.device.TemplateVersion() == v.version && (v.ours() || !v.missed()):
 		if v.Lease != nil && v.Lease.Ready != "" && v.device.Runs(v.version) {
 			return "up to date", "", c.Cluster.Offer(ctx, v.VM, "", time.Time{})
 		}
@@ -455,6 +476,9 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		}
 		if v.device.Metadata.Owner != "" {
 			return "updated", "leaving the fleet", nil
+		}
+		if !v.device.Runs(v.version) && v.window.schedule != "" {
+			return c.hold(ctx, v)
 		}
 		if !v.device.Runs(v.version) {
 			// The fleet changed just before the desktop left it.
@@ -467,10 +491,14 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 			return "update waits", "", c.Cluster.Offer(ctx, v.VM, "", time.Time{})
 		}
 		return "update waits", "the controller is being removed", nil
-	case c.Drain && v.ours() && !v.device.Pending() && v.device.Metadata.Owner == "":
+	case (c.Drain || !v.window.open()) && v.ours() && !v.device.Pending() && v.device.Metadata.Owner == "":
 		return c.giveBack(ctx, v, "update waits") // its update has not begun
+	case v.ours() && v.window.schedule != "":
+		return c.hold(ctx, v)
 	case v.away() && broken[v.Pool] == "":
 		return c.borrow(ctx, v, busy)
+	case v.said(v.version) && v.window.schedule != "":
+		return "update waits", v.window.schedule, nil // the agent does not begin before
 	case v.said(v.version):
 		return "updating", "because the person said so", c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
 	case v.taken():
@@ -482,6 +510,8 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		return "reserved", "to finish an update", err
 	case broken[v.Pool] != "" && !v.ours():
 		return "update waits", broken[v.Pool] + " failed with this version", nil
+	case !v.ours() && !v.window.open():
+		return "update waits", v.window.why(), nil
 	case !v.ours():
 		return c.take(ctx, v, busy, "update waits")
 	case v.label(DeviceFailed) != "" || c.timedOut(v):
@@ -495,6 +525,16 @@ func (c *Controller) idle(ctx context.Context, v view, busy map[string]int, brok
 		return "starting", "to update", c.Cluster.Start(ctx, v.Name)
 	}
 	return "updating", "to version " + v.version, c.Fleets.SetLabels(ctx, v.device.Metadata.Name, on)
+}
+
+// hold is for a desktop that is ours and was given a version which its agent may not
+// install now. Nobody gets it before it has done so. A person's own desktop goes back
+// to them all the same, and is borrowed again in the next session that ends.
+func (c *Controller) hold(ctx context.Context, v view) (string, string, error) {
+	if v.borrowed() {
+		return c.giveBack(ctx, v, "update waits")
+	}
+	return "reserved", v.window.schedule, nil
 }
 
 // wait tells the person that an update waits for them, and since when it did so
@@ -518,6 +558,8 @@ func (c *Controller) wait(ctx context.Context, v view, broken string) (string, s
 		return state, why, nil
 	case !v.due(c.Now()):
 		return state, why + ", until " + by.Format("2006-01-02 15:04 MST") + " at the latest", nil
+	case v.window.schedule != "":
+		return state, v.window.schedule, nil
 	case v.first != "":
 		return state, "for " + v.first + " to try the version", nil
 	case c.forced[v.Pool] >= max(c.Parallel, 1):

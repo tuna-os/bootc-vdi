@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/tuna-os/bootc-vdi/deploy"
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/kube"
 )
@@ -23,9 +24,10 @@ func uninstallCmd(o *options) *cobra.Command {
 		Long: `Take the controller and its rights away, for all pools.
 
 It leaves the desktops, who has them, and their devices in Flight Control. The
+pools that follow a fleet in the cluster do so no more, and keep their image. The
 controller first finishes the updates that it has begun and gives those desktops
-back. That can take as long as an update. Without the controller, desktops keep
-the image that they have.`,
+back. That can take as long as an update. Without the controller, desktops keep the
+image that they have.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
 			say := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) } //nolint:errcheck // a terminal
@@ -41,11 +43,27 @@ the image that they have.`,
 			if err != nil && !now {
 				return fmt.Errorf("%w. --now removes the controller all the same", err)
 			}
-			rights := installed[o.home]
-			if len(rights) == 0 && len(pools) == 0 {
+			followers, err := cluster.Followers(ctx, o.home)
+			if err != nil {
+				return err
+			}
+			following, err := cluster.RightsOf(ctx, deploy.FollowName)
+			if err != nil {
+				return err
+			}
+			rights, controller := installed[o.home], len(installed[o.home]) > 0 || len(pools) > 0
+			if !controller && len(followers) == 0 && len(following[o.home]) == 0 {
 				return fmt.Errorf("no controller is installed in namespace %s", o.home)
 			}
-			say("This removes the controller in namespace %s and its rights in %s.", o.home, strings.Join(rights, ", "))
+			if controller {
+				say("This removes the controller in namespace %s and its rights in %s.", o.home, strings.Join(rights, ", "))
+			}
+			for _, f := range followers {
+				say("This removes %s, so pool %s in namespace %s follows its fleet no more.", f.Name, f.Pool, f.Namespace)
+			}
+			if spaces := following[o.home]; len(spaces) > 0 {
+				say("It removes the account that does this, %s, and its rights in %s.", deploy.FollowName, strings.Join(spaces, ", "))
+			}
 			say("Desktops, claims and devices stay.")
 			if dryRun {
 				return nil
@@ -57,6 +75,9 @@ the image that they have.`,
 			}
 			ctx, stop := context.WithTimeout(ctx, wait)
 			defer stop()
+			if err := cluster.RemoveFollowers(ctx, o.home, followers, following[o.home]); err != nil {
+				return err
+			}
 			if !now && len(pools) > 0 {
 				if err := drain(ctx, cluster, o.home, pools, say); err != nil {
 					return fmt.Errorf("the controller has not finished: %w\nIt is still there and takes no more desktops. Run uninstall again, or install to go on with updates.\nWith --now it is removed at once", err)

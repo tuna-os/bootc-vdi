@@ -7,7 +7,11 @@
 #   scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
 #   scripts/kind.sh test    # people come and go while the image changes
 #   scripts/kind.sh fresh   # a pool with a new desktop for each session
+#   scripts/kind.sh desktop # the same with a real desktop: GNOME, accounts and
+#                           # home disks. It makes its own image
 #   scripts/kind.sh down    # delete the cluster and the registry
+#
+# test needs pool. fresh and desktop need up only, and fresh needs image.
 #
 # Needs Linux with KVM, docker, kubectl, kind, helm, jq, git, go, node, and podman
 # through sudo. `up` adds one line to /etc/hosts for the API's name. About 12 GB
@@ -20,7 +24,6 @@ KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
-CORRAL_COMMIT=${CORRAL_COMMIT:-d0fc40e039aef14330d6a4510d77aca9a81d697e}
 GRYPE_VERSION=${GRYPE_VERSION:-0.124.0}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/bootc-vdi-kind}
@@ -36,7 +39,10 @@ DASHBOARD=127.0.0.1:18006
 # The image has this name everywhere, and the VMs get it from the registry here
 # through a mirror setting. It does not exist on ghcr.io.
 IMAGE=ghcr.io/tuna-os/bootc-vdi-test
+GNOME_IMAGE=ghcr.io/tuna-os/bootc-vdi-gnome-test
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The Corral of the release.
+CORRAL_COMMIT=${CORRAL_COMMIT:-$(sed -n 's/^ARG CORRAL_COMMIT=//p' "$ROOT/Containerfile.follow")}
 
 export KUBECONFIG=$WORK/kubeconfig
 export XDG_CONFIG_HOME=$WORK/config # keeps this sign-in apart from your own
@@ -88,6 +94,27 @@ storage() {
   kubectl apply -k "$dir/snapshotter/deploy/kubernetes/snapshot-controller" >/dev/null
   git clone -q --depth 1 --branch "$CSI_VERSION" https://github.com/kubernetes-csi/csi-driver-host-path "$dir/driver"
   "$dir/driver/deploy/kubernetes-latest/deploy.sh" >"$WORK/csi.log" 2>&1 || { tail -40 "$WORK/csi.log"; fail "the storage driver"; }
+  # It packs whole disks and compresses them. For the disk of a real desktop that takes
+  # longer than the five minutes that KubeVirt gives a snapshot, and than the minute
+  # after which two of its helpers give up. So its tar leaves out the empty parts, and
+  # does not compress.
+  cat >"$dir/tar" <<'TAR'
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case $1 in
+  czf) shift; exec tar -cSf "$@" ;;
+  zxvf) shift; exec tar -xvf "$@" ;;
+esac
+exec tar "$@"
+TAR
+  kubectl create configmap csi-hostpath-tar --from-file="$dir/tar"
+  kubectl get statefulset csi-hostpathplugin -o json | jq '
+    .spec.template.spec |= (
+      .volumes += [{name: "tar", configMap: {name: "csi-hostpath-tar", defaultMode: 493}}] |
+      (.containers[] | select(.name == "hostpath").volumeMounts) += [{name: "tar", mountPath: "/usr/local/bin/tar", subPath: "tar"}] |
+      (.containers[] | select(.name == "csi-snapshotter" or .name == "csi-provisioner").args) += ["--timeout=15m"])' |
+    kubectl replace -f -
+  kubectl rollout status statefulset/csi-hostpathplugin --timeout=5m
   kubectl apply -f "$dir/driver/examples/csi-storageclass.yaml"
   rm -rf "$dir"
 }
@@ -234,14 +261,16 @@ FILE
   rm -r "$dir"
 }
 
-# fleet IMAGE [FILE]: the version that the desktops should have.
+# fleet IMAGE [FILE]: the version that the desktops should have. With SCHEDULE, a line
+# of cron, they may begin to update only in the minute after it.
 fleet() {
-  jq -n --arg name "$FLEET" --arg pool "$POOL" --arg image "$IMAGE:$1" --arg file "${2:-}" '{
+  jq -n --arg name "$FLEET" --arg pool "$POOL" --arg image "$IMAGE:$1" --arg file "${2:-}" --arg at "${SCHEDULE:-}" '{
     apiVersion: "flightctl.io/v1beta1", kind: "Fleet", metadata: {name: $name},
     spec: {
       selector: {matchLabels: {"corral.dev/pool": $pool, "corral.dev/updates": "on"}},
       template: {spec: ({os: {image: $image}} +
-        if $file == "" then {} else {config: [{name: "files", inline: [{path: $file, content: "1"}]}]} end)}}}' |
+        (if $file == "" then {} else {config: [{name: "files", inline: [{path: $file, content: "1"}]}]} end) +
+        if $at == "" then {} else {updatePolicy: {updateSchedule: {at: $at, timeZone: "UTC", startGraceDuration: "1m"}}} end)}}}' |
     flightctl apply -f -
 }
 
@@ -274,6 +303,12 @@ checked() {
   fleet "$1"
 }
 
+# Hours and a schedule that are closed now and for the next hours.
+closed_hours() { echo "daily $(date -u -d '+6 hours' +%H:00)-$(date -u -d '+7 hours' +%H:00) UTC"; }
+closed_cron() { echo "0 $(date -u -d '+6 hours' +%-H) * * *"; }
+# says_why VM TEXT: status says why the desktop does not update.
+says_why() { desks status --json | jq -e --arg vm "$1" --arg text "$2" '.desktops[] | select(.vm == $vm) | tostring | contains($text)'; }
+
 # start_code WHO VM: how Corral answers when a person starts the desktop now.
 start_code() {
   curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Tailscale-User-Login: $1" "http://$DASHBOARD/api/vdi/desktops/vm/$NS/$2/start"
@@ -289,13 +324,13 @@ dashboard() {
   "$node/node_modules/.bin/playwright" install --with-deps chromium
   mkdir -p "$WORK/shots"
   # A session ends soon after its last screen closes, and never without one.
-  CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_VDI_DISCONNECT_GRACE=5s CORRAL_ADMINS=admin \
+  CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_VDI_DISCONNECT_GRACE=${GRACE:-5s} CORRAL_ADMINS=admin \
     corral web --addr "$DASHBOARD" >"$WORK/dashboard.log" 2>&1 &
   # shellcheck disable=SC2064 # this process, and not a later one
   trap "kill $! 2>/dev/null || true" EXIT
   until_ok 60 "the dashboard answers" curl -fsS -o /dev/null "http://$DASHBOARD/api/capabilities"
 }
-# person WHO get|full|asked|update|updating|look|start|leave NAME: see person.js.
+# person WHO get|full|asked|update|updating|look|screen|start|leave NAME: see person.js.
 person() { NODE_PATH=$WORK/node/node_modules SHOTS=$WORK/shots node "$ROOT/scripts/person.js" "http://$DASHBOARD" "$@"; }
 
 # answering N: how many copies of Flight Control's service run. With 0, nobody gets an answer.
@@ -368,23 +403,29 @@ left_over() { desks status --json | jq -e --arg d "$1" '.gone // [] | any(.devic
 none_left() { desks status --json | jq -e '.gone // [] | length == 0'; }
 
 # can VERB GROUP|- RESOURCE[/SUBRESOURCE] NAMESPACE [NAME]: whether the controller's
-# account may do it. kubectl auth can-i cannot say: it drops the group of a
+# account, or ACCOUNT, may do it. kubectl auth can-i cannot say: it drops the group of a
 # resource that this cluster does not serve, and Flight Control's are such.
 can() {
-  jq -n --arg verb "$1" --arg group "${2#-}" --arg what "$3" --arg ns "$4" --arg name "${5:-}" '
+  jq -n --arg verb "$1" --arg group "${2#-}" --arg what "$3" --arg ns "$4" --arg name "${5:-}" \
+    --arg account "${ACCOUNT:-bootc-vdi}" '
     {apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: {
-      user: "system:serviceaccount:bootc-vdi:bootc-vdi",
+      user: "system:serviceaccount:bootc-vdi:\($account)",
       groups: ["system:serviceaccounts", "system:serviceaccounts:bootc-vdi", "system:authenticated"],
       resourceAttributes: {verb: $verb, group: $group, namespace: $ns, name: $name,
         resource: ($what / "/")[0], subresource: (($what / "/")[1] // "")}}}' |
     kubectl create -f - -o jsonpath='{.status.allowed}'
 }
-rights() {
+# may WHO: reads lines with true or false, and what can takes.
+may() {
   local x may
   while read -r may x; do
     # shellcheck disable=SC2086 # a list of words
-    [ "$(can $x)" = "$may" ] || fail "may the controller $x? It should be $may"
-  done <<RIGHTS
+    [ "$(can $x)" = "$may" ] || fail "may $1 $x? It should be $may"
+  done
+  ok "$1 has the rights that it needs, and no others"
+}
+rights() {
+  may "the controller" <<RIGHTS
 true list kubevirt.io virtualmachines $NS
 true patch flightctl.io devices flightctl
 true update flightctl.io enrollmentrequests/approval flightctl
@@ -404,25 +445,35 @@ false delete flightctl.io devices flightctl
 false get flightctl.io devices/console flightctl
 false create flightctl.io certificatesigningrequests flightctl
 RIGHTS
-  ok "the controller has the rights that it needs, and no others"
+}
+
+# desks_space: the namespace of the desktops, and a key for the images.
+desks_space() {
+  kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+  [ -f "$WORK/ssh.pub" ] || ssh-keygen -q -t ed25519 -N '' -f "$WORK/ssh"
+}
+# new_pool NAME IMAGE SIZE FLAG...
+new_pool() {
+  local name=$1 image=$2 size=$3
+  shift 3
+  CORRAL_REGISTRY_MIRROR=$(registry) vdi pool create "$name" --image "$image" --size "$size" --everybody \
+    --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" "$@"
 }
 
 pool() {
-  local key vm
-  kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+  local vm
+  desks_space
   fleet v1
 
   say "Corral makes a pool from the image"
-  ssh-keygen -q -t ed25519 -N '' -f "$WORK/ssh" <<<y >/dev/null
-  key=$(cat "$WORK/ssh.pub")
-  CORRAL_REGISTRY_MIRROR=$(registry) vdi pool create "$POOL" --image "$IMAGE:v1" --size "$SIZE" \
-    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$key"
-  [ "$(members | wc -l)" = "$SIZE" ] || fail "the pool does not have $SIZE desktops"
+  new_pool "$POOL" "$IMAGE:v1" 1 --disk 10Gi --mem 2G
 
   say "The pool joins the fleet"
   controller
   rights
   credential 1
+  vdi pool scale "$POOL" --size "$SIZE" # the new desktop joins like the first one
+  [ "$(members | wc -l)" = "$SIZE" ] || fail "the pool does not have $SIZE desktops"
   for vm in $(members); do
     until_ok 900 "$vm joined by itself and runs the fleet's version" good "$vm" v1
     until_ok 180 "$vm is off and free again" free "$vm"
@@ -457,8 +508,17 @@ test_all() {
   grep -q "pillow" "$WORK/scan.txt" || { cat "$WORK/scan.txt"; fail "the scan stopped for another reason"; }
   [ "$(flightctl get fleet "$FLEET" -o json | jq -r .spec.template.spec.os.image)" = "$IMAGE:v1" ] || fail "the fleet has another image"
   ok "an image with known vulnerabilities does not reach the fleet"
+  desks hours "$POOL" "$(closed_hours)"
   checked v2 v1 || { cat "$WORK/scan.txt"; fail "the scan stopped a good image"; }
   ok "the next image, without them, does"
+  until_ok 60 "the new image waits for the update hours of the pool" says_why "$other" "update hours of the pool"
+  SCHEDULE=$(closed_cron) fleet v2
+  desks hours "$POOL" any
+  until_ok 60 "the new image waits for the updateSchedule of the fleet" says_why "$other" "updateSchedule of fleet"
+  sleep 15 # three looks of the controller
+  off "$other" || fail "a desktop runs for an update at the wrong time"
+  [ -z "$(holder "$other")" ] || fail "a desktop is reserved at the wrong time"
+  fleet v2
   until_ok 60 "the free desktop is reserved for its update" held_by "$other" bootc-vdi
   if vdi assign "$POOL" ben; then fail "Ben got a desktop that is about to restart"; fi
   person ben full "$POOL"
@@ -477,10 +537,10 @@ test_all() {
   person ben get "$POOL"
   held_by "$other" ben || fail "Ben did not get the free desktop"
   ok "Ben gets the other desktop now"
-  person ana leave "$ana"
+  vdi unassign "$ana" # it has Ana's files, so only an admin can take it back
   until_ok 900 "Ana's desktop updated after Ana left" good "$ana" v2
   until_ok 180 "Ana's desktop is free again" free "$ana"
-  person ben leave "$other"
+  vdi unassign "$other"
   until_ok 180 "Ben's desktop is free again" free "$other"
   desks status | grep "$IMAGE:v2: .*serious vulnerabilities with a fix.*(scanned " || fail "status does not know the scan: $(desks status)"
   ok "status shows the last scan of the image"
@@ -598,15 +658,43 @@ test_all() {
 made_from() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-made-from}'; }
 is_from() { [ "$(made_from "$1")" = "$2" ]; }
 template_image() { kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.annotations.corral\.bootc/image}'; }
+is_not_from() { [ -n "$(made_from "$1")" ] && ! is_from "$1" "$2"; }
 follow() { CORRAL_REGISTRY_MIRROR=$(registry) desks follow "$POOL" --fleet "$FLEET"; }
+
+# follower: the same, in the cluster and by itself.
+follower() {
+  docker build -q -t bootc-vdi-follow:dev -f "$ROOT/Containerfile.follow" --build-arg "CORRAL_COMMIT=$CORRAL_COMMIT" "$ROOT"
+  kind load docker-image bootc-vdi-follow:dev --name "$CLUSTER"
+  desks follow "$POOL" --fleet "$FLEET" --in-cluster --image bootc-vdi-follow:dev --every 1m \
+    --registry-mirror "$(registry)" --yes
+}
+in_log() { grep -qF "$1" <<<"$(kubectl -n bootc-vdi logs "deployment/bootc-vdi-follow-$NS-$POOL")"; }
+follower_rights() {
+  ACCOUNT=bootc-vdi-follow may "the follower" <<RIGHTS
+true create kubevirt.io virtualmachines $NS
+true get flightctl.io fleets flightctl
+false list flightctl.io fleets flightctl
+false patch flightctl.io devices flightctl
+false update flightctl.io fleets flightctl
+false update flightctl.io enrollmentrequests/approval flightctl
+false create - pods/exec $NS
+false create rbac.authorization.k8s.io rolebindings $NS
+false create kubevirt.io virtualmachines default
+false get - secrets default
+false get - secrets flightctl
+false get - secrets bootc-vdi
+false get - secrets kube-system
+false create - pods bootc-vdi
+RIGHTS
+}
 
 # A pool that makes a new desktop for each session has no agent and no controller.
 fresh() {
   local POOL=fresh FLEET=fresh used free uid new
   say "A pool with a new desktop for each session"
+  desks_space
   fleet v1
-  CORRAL_REGISTRY_MIRROR=$(registry) vdi pool create "$POOL" --image "$IMAGE:v1" --size 2 --ephemeral \
-    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")"
+  new_pool "$POOL" "$IMAGE:v1" 2 --ephemeral --disk 10Gi --mem 2G
   follow
   is_from fresh-1 fresh-golden || fail "a desktop is from $(made_from fresh-1)"
   vdi assign "$POOL" cleo
@@ -621,8 +709,12 @@ fresh() {
   grep -q "no-such-version" <<<"$(desks status 2>&1 >/dev/null)" || fail "status does not say that the build failed"
   ok "a build that fails changes nothing, and status says so"
 
+  say "The cluster follows the fleet by itself"
+  follower
+  follower_rights
   fleet v2
-  follow
+  until_ok 1500 "the free desktop is made again" is_not_from "$free" fresh-golden
+  until_ok 300 "the follower has finished" in_log "Pool $POOL has $IMAGE:v2"
   new=$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.annotations.corral\.dev/vdi-golden}')
   [ "$(template_image "$new")" = "$IMAGE:v2" ] || fail "the template $new has $(template_image "$new")"
   is_from "$free" "$new" || fail "the free desktop is from $(made_from "$free")"
@@ -634,10 +726,116 @@ fresh() {
   until_ok 900 "Cleo leaves" vdi unassign "$used"
   is_from "$used" "$new" || fail "Cleo's desktop is from $(made_from "$used")"
   ok "Cleo's desktop has the new image for the next session"
+  [ "$(state "$used")" = free ] && [ "$(image_of "$used")" = "$IMAGE:v2" ] || fail "status does not show the image of $used: $(desks status)"
+  ok "status shows these desktops without a controller"
   uid=$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')
   follow
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the desktop was made again for nothing"
   ok "nothing happens until the fleet changes again"
+
+  say "Uninstall"
+  desks uninstall --yes
+  if grep follow <<<"$(kubectl -n bootc-vdi get deployments,serviceaccounts -o name)"; then fail "the follower still runs"; fi
+  [ "$(ACCOUNT=bootc-vdi-follow can create kubevirt.io virtualmachines "$NS")" = false ] || fail "the follower still has rights in $NS"
+  [ "$(ACCOUNT=bootc-vdi-follow can get flightctl.io fleets flightctl)" = false ] || fail "the follower still has rights in Flight Control"
+  ok "the follower and its rights are gone"
+}
+
+# desktop: what a company would have. People with a real GNOME desktop, an account and
+# a home disk, whose image changes while they work.
+gnome_image() {
+  local reg dir ref
+  reg=$(registry)/${GNOME_IMAGE#*/}
+  dir=$(mktemp -d "$WORK/gnome.XXXX")
+  say "GNOME image"
+  ref=$(sed -n 's/^FROM //p' "$ROOT/scripts/desktop/Containerfile")
+  cp "$ROOT"/scripts/desktop/* "$WORK/corral/scripts/e2e-desktop/probe.sh" "$dir/"
+  sudo podman build -q -t "$reg:v1" "$dir"
+  # The numbers of the users and groups of the system can be others in a new image.
+  printf 'FROM %s:v1\nRUN groupadd --system bootc-vdi-newer && echo 2 >/usr/share/corral-e2e-version\n' "$reg" |
+    sudo podman build -q -t "$reg:v2" --pull=never -
+  sudo podman push -q --tls-verify=false "$reg:v1"
+  sudo podman push -q --tls-verify=false "$reg:v2"
+  sudo podman rmi -f "$reg:v1" "$reg:v2" "$ref" >/dev/null # the disks need the room
+  rm -r "$dir"
+  df -h /
+}
+
+# What the desktop says about itself on its serial console: probe.sh.
+serial() { kubectl -n "$NS" logs -l "vm.kubevirt.io/name=$1" -c guest-console-log --tail=-1 2>/dev/null | tr -d '\r'; }
+has_answered() { grep -q 'corral| CORRAL-END' <<<"$(serial "$1")"; }
+# session STEP WHO: this person gets a desktop on the page, and GNOME runs for them.
+# The input has more checks of what it answers. Corral's own test of such a desktop has
+# these functions, and "person" there is all that must be true of the account and the
+# home disk.
+session() {
+  local checks
+  checks=$(cat)
+  person "$2" get "$POOL"
+  desk=$(desktop_of "$2")
+  [ -n "$desk" ] || fail "$2 did not get a desktop"
+  until_ok 900 "the desktop of $2 answers" has_answered "$desk"
+  serial "$desk" >"$OUT/$1.serial.log"
+  sed -n 's/.*corral| //p' "$OUT/$1.serial.log" >"$OUT/$1.txt"
+  sed '/^# journal$/,$d' "$OUT/$1.txt"
+  person "$2" screen "$desk"
+  mv "$WORK/shots/$2-screen.png" "$OUT/$1.png"
+  # shellcheck disable=SC2016 # for the other shell
+  { echo '. "$CHECKS"; person "$WHO"'; echo "$checks"; echo 'exit $failed'; } |
+    CHECKS=$WORK/corral/scripts/e2e-desktop/checks.sh OUT=$OUT STEP=$1 WHO=$2 bash ||
+    fail "the desktop of $2 is not as it should be. $OUT has what it said"
+}
+made_again() { [ "$(kubectl -n "$NS" get vm "$1" -o jsonpath='{.metadata.uid}')" != "$2" ] && [ -z "$(holder "$1")" ]; }
+leaves() { # WHO: gives the desktop back on the page, and it is made again.
+  local uid
+  uid=$(kubectl -n "$NS" get vm "$desk" -o jsonpath='{.metadata.uid}')
+  person "$1" leave "$desk"
+  until_ok 1200 "the desktop is new for the next person" made_again "$desk" "$uid"
+}
+
+desktop() {
+  local POOL=gnome FLEET=gnome IMAGE=$GNOME_IMAGE desk boot OUT=$WORK/desktop
+  mkdir -p "$OUT"
+  gnome_image
+  # The next image is built beside a desktop that somebody uses, and a runner has 16 GB.
+  # VMs then reserve less than they may use.
+  kubectl -n kubevirt patch kubevirt kubevirt --type merge \
+    -p '{"spec":{"configuration":{"developerConfiguration":{"memoryOvercommit":150}}}}'
+  desks_space
+  GRACE=8h dashboard
+
+  say "A pool of GNOME desktops"
+  fleet v1
+  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --disk 20Gi --mem 4G --cpu 3
+  follower
+
+  say "Ana and Ben work"
+  session ana-first ana <<'CHECKS'
+has '^note $' "the home disk is new"
+has '^image-version 1$' "the desktop has the first image"
+CHECKS
+  leaves ana
+  session ben-first ben <<'CHECKS'
+has '^note $' "Ben does not get the file of Ana"
+hasnt '^person ana$' "Ana has no account on the desktop of Ben"
+CHECKS
+  leaves ben
+  session ana-again ana <<'CHECKS'
+has '^note the desktop of ana$' "Ana's file is there on a new desktop"
+CHECKS
+
+  say "The image changes while Ana works"
+  boot=$(start_of "$desk")
+  fleet v2
+  until_ok 1800 "the pool has the new image" in_log "Pool $POOL has $IMAGE:v2"
+  held_by "$desk" ana || fail "Ana lost the desktop"
+  [ "$(start_of "$desk")" = "$boot" ] || fail "Ana's desktop restarted while in use"
+  ok "Ana's desktop stayed as it was"
+  leaves ana
+  session ana-newer ana <<'CHECKS'
+has '^image-version 2$' "the next desktop has the new image"
+has '^note the desktop of ana$' "Ana's file is there with the new image"
+CHECKS
 }
 
 down() {
@@ -655,6 +853,7 @@ case ${1:-} in
   pool) pool ;;
   test) test_all ;;
   fresh) fresh ;;
+  desktop) desktop ;;
   down) down ;;
-  *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,19s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

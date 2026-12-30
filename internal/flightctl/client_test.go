@@ -99,13 +99,13 @@ func TestErrors(t *testing.T) {
 			_, _ = io.WriteString(w, `{"message":"no right"}`)
 		}
 	})
-	if _, err := c.FleetVersion(t.Context(), "none"); !errors.Is(err, ErrNotFound) {
+	if _, err := c.Fleet(t.Context(), "none"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("%v", err)
 	}
-	if _, err := c.FleetVersion(t.Context(), "moved"); err == nil {
+	if _, err := c.Fleet(t.Context(), "moved"); err == nil {
 		t.Error("a redirect is no answer")
 	}
-	if _, err := c.FleetVersion(t.Context(), "x"); err == nil || !strings.Contains(err.Error(), "no right") {
+	if _, err := c.Fleet(t.Context(), "x"); err == nil || !strings.Contains(err.Error(), "no right") {
 		t.Errorf("%v", err)
 	}
 	if _, err := New(Config{Server: "http://x", TokenFile: "t"}); err == nil {

@@ -44,7 +44,7 @@ the parts work together, and why. What the cluster gets is in [`deploy/`](deploy
 - What we publish (`release` and `pages`) uses no cache. The other workflows do.
 - The browser demo on the showcase page is Corral at the commit in
   `.github/workflows/pages.yml`. The cluster test has its own, `CORRAL_COMMIT` in
-  `scripts/kind.sh`.
+  `Containerfile.follow`, which the release uses too.
 
 ## Security
 

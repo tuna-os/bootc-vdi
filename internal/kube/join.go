@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,28 +25,35 @@ const diskName = "bootc-vdi-join"
 // configuration through cloud-init. It is safe to run again, for example after
 // the pool grew or for a new credential. ends is the end date of the credential,
 // or zero when it is not known.
-func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []byte, ends time.Time) ([]string, error) {
+//
+// The template of the pool gets the same, so that new desktops have it from the start.
+// The second result says why it did not.
+func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []byte, ends time.Time) ([]string, string, error) {
 	secret := pool + "-bootc-vdi"
 	var members []string
 	// Look at all of them before the first change.
 	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool}, func(o *unstructured.Unstructured) error {
 		members = append(members, o.GetName())
-		_, err := joinPatch(o, fleet, secret, ends)
+		_, err := joinPatch(o, pool, fleet, secret, ends)
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(members) == 0 {
-		return nil, fmt.Errorf("pool %q has no desktops in namespace %s", pool, c.ns)
+		return nil, "", fmt.Errorf("pool %q has no desktops in namespace %s", pool, c.ns)
+	}
+	template, why, err := c.template(ctx, pool)
+	if err != nil {
+		return nil, "", err
 	}
 	if err := c.applySecret(ctx, secret, userData(agentConfig)); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	names := make([]string, 0, len(members))
 	var errs []error
 	for _, name := range members {
-		err := c.joinOne(ctx, name, fleet, secret, ends)
+		err := c.joinOne(ctx, name, pool, fleet, secret, ends)
 		switch {
 		case err == nil:
 			names = append(names, name)
@@ -53,12 +61,58 @@ func (c *Cluster) Join(ctx context.Context, pool, fleet string, agentConfig []by
 			errs = append(errs, fmt.Errorf("changing %s: %w", name, err))
 		}
 	}
-	return names, errors.Join(errs...)
+	if template == nil || len(errs) > 0 {
+		return names, why, errors.Join(errs...)
+	}
+	if err := c.joinOne(ctx, template.GetName(), pool, fleet, secret, ends); err != nil {
+		return names, "", fmt.Errorf("changing the template %s: %w", template.GetName(), err)
+	}
+	return names, "", nil
+}
+
+// poolPrefix is the name of Corral's ConfigMap for a pool, without the pool.
+const poolPrefix = "corral-vdi-pool-"
+
+// template is the VM that Corral clones the new desktops of pool from. It is nil, with
+// the reason, when nobody knows it or when it is not for this pool alone.
+func (c *Cluster) template(ctx context.Context, pool string) (*unstructured.Unstructured, string, error) {
+	from := map[string]string{}
+	err := c.each(ctx, configMaps, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
+		if name, ok := strings.CutPrefix(o.GetName(), poolPrefix); ok {
+			var spec struct {
+				Source struct {
+					From string `json:"from"`
+				} `json:"source"`
+			}
+			if err := json.Unmarshal([]byte(text(o, "data", "spec")), &spec); err != nil && name == pool {
+				return fmt.Errorf("reading Corral's settings of pool %s: %w", pool, err)
+			}
+			from[name] = spec.Source.From
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	name := from[pool]
+	if name == "" {
+		return nil, "Corral does not know the template of this pool", nil
+	}
+	for other, theirs := range from {
+		if other != pool && theirs == name {
+			return nil, fmt.Sprintf("pool %s has the same template, %s", other, name), nil
+		}
+	}
+	o, err := c.dyn.Resource(vms).Namespace(c.ns).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, "its template " + name + " was deleted", nil
+	}
+	return o, "", err
 }
 
 // joinOne reads the VM and changes it. KubeVirt and Corral change VMs too: if one
 // of them did so in between, it begins again.
-func (c *Cluster) joinOne(ctx context.Context, name, fleet, secret string, ends time.Time) error {
+func (c *Cluster) joinOne(ctx context.Context, name, pool, fleet, secret string, ends time.Time) error {
 	api := c.dyn.Resource(vms).Namespace(c.ns)
 	changed := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsInvalid(err) } // a "test" that fails is "invalid"
 	return retry.OnError(retry.DefaultBackoff, changed, func() error {
@@ -66,7 +120,7 @@ func (c *Cluster) joinOne(ctx context.Context, name, fleet, secret string, ends 
 		if err != nil {
 			return err
 		}
-		patch, err := joinPatch(o, fleet, secret, ends)
+		patch, err := joinPatch(o, pool, fleet, secret, ends)
 		if err != nil {
 			return err
 		}
@@ -102,9 +156,9 @@ func (c *Cluster) applySecret(ctx context.Context, name, data string) error {
 	return err
 }
 
-// joinPatch is the change to one VM: a label, the end date of the credential, and
+// joinPatch is the change to one VM: its labels, the end date of the credential, and
 // the disk if it is missing. It fails if the VM is no longer the one that was read.
-func joinPatch(vm *unstructured.Unstructured, fleet, secret string, ends time.Time) ([]byte, error) {
+func joinPatch(vm *unstructured.Unstructured, pool, fleet, secret string, ends time.Time) ([]byte, error) {
 	name := vm.GetName()
 	if vm.GetLabels()[desk.LabelMode] == "ephemeral" {
 		return nil, fmt.Errorf("%s is made new for each session, so it must not join: build its pool from the new image instead", name)
@@ -126,10 +180,12 @@ func joinPatch(vm *unstructured.Unstructured, fleet, secret string, ends time.Ti
 		Path  string `json:"path"`
 		Value any    `json:"value"`
 	}
-	ops := []op{
-		{"test", "/metadata/resourceVersion", vm.GetResourceVersion()},
-		{"add", "/metadata/labels/bootc-vdi.corral.dev~1fleet", fleet},
+	ops := []op{{"test", "/metadata/resourceVersion", vm.GetResourceVersion()}}
+	if vm.GetLabels() == nil {
+		ops = append(ops, op{"add", "/metadata/labels", map[string]any{}})
 	}
+	ops = append(ops, op{"add", "/metadata/labels/bootc-vdi.corral.dev~1fleet", fleet},
+		op{"add", "/metadata/labels/bootc-vdi.corral.dev~1pool", pool})
 	const endsPath = "/metadata/annotations/bootc-vdi.corral.dev~1credential-ends"
 	if _, has := vm.GetAnnotations()[desk.AnnoCredentialEnds]; !ends.IsZero() {
 		if vm.GetAnnotations() == nil {
@@ -159,9 +215,29 @@ func joinPatch(vm *unstructured.Unstructured, fleet, secret string, ends time.Ti
 // Limit writes on each member of a pool how long an update waits for a person. 0
 // takes the limit away.
 func (c *Cluster) Limit(ctx context.Context, pool string, limit time.Duration) (int, error) {
-	var members []string
-	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelPool + "=" + pool + "," + desk.LabelFleet}, func(o *unstructured.Unstructured) error {
-		members = append(members, o.GetName())
+	if limit > 0 {
+		return c.note(ctx, pool, desk.AnnoLimit, limit.String())
+	}
+	return c.note(ctx, pool, desk.AnnoLimit, "")
+}
+
+// Hours writes on each member of a pool when its updates may begin. No hours means
+// that they may at any time.
+func (c *Cluster) Hours(ctx context.Context, pool, hours string) (int, error) {
+	return c.note(ctx, pool, desk.AnnoHours, hours)
+}
+
+// note writes an annotation on each member of a pool that joins, and on its template,
+// which new members come from. An empty value takes it away. It counts the members.
+func (c *Cluster) note(ctx context.Context, pool, key, value string) (int, error) {
+	var members, templates []string
+	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelFleet}, func(o *unstructured.Unstructured) error {
+		switch labels := o.GetLabels(); {
+		case labels[desk.LabelPool] == pool && inFleet(o):
+			members = append(members, o.GetName())
+		case labels[desk.LabelPool] == "" && labels[desk.LabelFor] == pool:
+			templates = append(templates, o.GetName())
+		}
 		return nil
 	})
 	if err != nil {
@@ -170,17 +246,17 @@ func (c *Cluster) Limit(ctx context.Context, pool string, limit time.Duration) (
 	if len(members) == 0 {
 		return 0, fmt.Errorf("pool %q has no desktops in namespace %s that join a fleet: run corral bootc-vdi join first", pool, c.ns)
 	}
-	var value any
-	if limit > 0 {
-		value = limit.String()
+	var to any
+	if value != "" {
+		to = value
 	}
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{desk.AnnoLimit: value}}})
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{key: to}}})
 	if err != nil {
 		return 0, err
 	}
-	for i, name := range members {
+	for i, name := range append(templates, members...) {
 		if _, err := c.dyn.Resource(vms).Namespace(c.ns).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			return i, fmt.Errorf("changing %s: %w. Run the command again", name, err)
+			return max(0, i-len(templates)), fmt.Errorf("changing %s: %w. Run the command again", name, err)
 		}
 	}
 	return len(members), nil

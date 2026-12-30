@@ -71,10 +71,24 @@ func Objects(o Options) ([]*unstructured.Unstructured, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, obj := range raw {
+		if obj.GetKind() == "Deployment" {
+			if err := o.fillDeployment(obj); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return o.place(raw)
+}
+
+// place puts the objects of the files into the namespaces of o, and adds the CA.
+func (o Options) place(raw []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
 	out := make([]*unstructured.Unstructured, 0, len(raw)+2*len(o.Namespaces))
 	for _, obj := range raw {
-		if err := o.fill(obj); err != nil {
-			return nil, err
+		if obj.GetKind() == "RoleBinding" {
+			if err := o.fillBinding(obj); err != nil {
+				return nil, err
+			}
 		}
 		switch {
 		case obj.GetKind() == "Namespace":
@@ -110,18 +124,27 @@ func read() ([]*unstructured.Unstructured, error) {
 		if err != nil {
 			return nil, err
 		}
-		docs := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
-		for {
-			obj := &unstructured.Unstructured{}
-			if err := docs.Decode(obj); errors.Is(err, io.EOF) {
-				break
-			} else if err != nil {
-				return nil, fmt.Errorf("%s: %w", name.Name(), err)
-			}
-			out = append(out, obj)
+		objs, err := decode(name.Name(), data)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, objs...)
 	}
 	return out, nil
+}
+
+func decode(name string, data []byte) ([]*unstructured.Unstructured, error) {
+	var out []*unstructured.Unstructured
+	docs := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+	for {
+		obj := &unstructured.Unstructured{}
+		if err := docs.Decode(obj); errors.Is(err, io.EOF) {
+			return out, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		out = append(out, obj)
+	}
 }
 
 func (o Options) ca() *unstructured.Unstructured {
@@ -132,25 +155,25 @@ func (o Options) ca() *unstructured.Unstructured {
 	}}
 }
 
-func (o Options) fill(obj *unstructured.Unstructured) error {
-	switch obj.GetKind() {
-	case "RoleBinding":
-		subjects, _, err := unstructured.NestedSlice(obj.Object, "subjects")
-		if err != nil {
-			return err
-		}
-		for _, s := range subjects {
-			subject, ok := s.(map[string]any)
-			if !ok || subject["namespace"] != homeNamespace {
-				return fmt.Errorf("the RoleBinding in %s is for another account", obj.GetNamespace())
-			}
-			subject["namespace"] = o.Home
-		}
-		return unstructured.SetNestedSlice(obj.Object, subjects, "subjects")
-	case "Deployment":
-		return o.fillDeployment(obj)
+func (o Options) fillBinding(obj *unstructured.Unstructured) error {
+	subjects, _, err := unstructured.NestedSlice(obj.Object, "subjects")
+	if err != nil {
+		return err
 	}
-	return nil
+	for _, s := range subjects {
+		subject, ok := s.(map[string]any)
+		if !ok || subject["namespace"] != homeNamespace {
+			return fmt.Errorf("the RoleBinding in %s is for another account", obj.GetNamespace())
+		}
+		subject["namespace"] = o.Home
+	}
+	return unstructured.SetNestedSlice(obj.Object, subjects, "subjects")
+}
+
+// stampCA is for a program that reads the CA once, so a new one must start it again.
+func (o Options) stampCA(obj *unstructured.Unstructured) error {
+	return unstructured.SetNestedField(obj.Object, fmt.Sprintf("%x", sha256.Sum256([]byte(o.CA))),
+		"spec", "template", "metadata", "annotations", "bootc-vdi.corral.dev/ca-sha256")
 }
 
 func (o Options) fillDeployment(obj *unstructured.Unstructured) error {
@@ -198,9 +221,7 @@ func (o Options) fillDeployment(obj *unstructured.Unstructured) error {
 	if err := unstructured.SetNestedSlice(obj.Object, containers, template...); err != nil {
 		return err
 	}
-	// The controller reads the CA once, so a new one must start it again.
-	return unstructured.SetNestedField(obj.Object, fmt.Sprintf("%x", sha256.Sum256([]byte(o.CA))),
-		"spec", "template", "metadata", "annotations", "bootc-vdi.corral.dev/ca-sha256")
+	return o.stampCA(obj)
 }
 
 // Rights says in one line for each rule what the objects let the controller do.

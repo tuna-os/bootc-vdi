@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/tuna-os/bootc-vdi/deploy"
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/flightctl"
 	"github.com/tuna-os/bootc-vdi/internal/kube"
@@ -87,6 +88,7 @@ func (f *follower) look(ctx context.Context, now time.Time) error {
 		return errors.Join(err, f.say(ctx, used, templates, now.UTC().Format("2006-01-02 15:04 UTC")+": "+err.Error()))
 	}
 	f.failed = ""
+	fmt.Printf("Pool %s has %s. A desktop that a person uses gets it when they leave\n", f.pool, image)
 	return f.say(ctx, used, templates, "")
 }
 
@@ -106,8 +108,12 @@ func followCmd(o *options) *cobra.Command {
 	var fleet string
 	var every time.Duration
 	var account account
+	in := inCluster{o: o}
 	c := &cobra.Command{
 		Use: "follow POOL", Args: cobra.ExactArgs(1),
+		Example: `  corral bootc-vdi follow office --fleet office --in-cluster
+  corral bootc-vdi follow office --fleet office --in-cluster --dry-run > follow.yaml
+  corral bootc-vdi follow office --fleet office`,
 		Short: "Give a pool with a new desktop for each session the image of a fleet",
 		Long: `Give a pool with a new desktop for each session the image of a fleet.
 
@@ -121,11 +127,24 @@ failed again after an hour. It uses your own account in Kubernetes, which must b
 allowed to build images there, and in Flight Control: the sign-in of the flightctl
 command, or --server and --token-file.
 
+With --in-cluster it runs in the cluster instead, and goes on without you. It gets an
+account of its own there, which can read the fleets and nothing else in Flight Control.
+In the namespace of the pools it can run any VM and read each Secret, because that is
+what a build takes. It shows all this, and asks first. The controller gets no more
+rights. --dry-run prints the YAML, for example for GitOps.
+
 Only the image counts, and not other settings of the fleet. Give each image a tag
 or a digest of its own: nobody can see here that a tag has moved.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if every != 0 && every < time.Minute {
 				return errors.New("--every must be a minute or more")
+			}
+			if in.on {
+				if every == 0 {
+					every = 5 * time.Minute
+				}
+				in.caFile = account.fc.CAFile
+				return in.install(cmd, deploy.Follow{Pool: args[0], Fleet: fleet, Every: every.String(), Mirror: in.mirror})
 			}
 			cluster, err := o.connect()
 			if err != nil {
@@ -159,8 +178,9 @@ or a digest of its own: nobody can see here that a tag has moved.`,
 		},
 	}
 	c.Flags().StringVar(&fleet, "fleet", "", "Name of the fleet in Flight Control")
-	c.Flags().DurationVar(&every, "every", 0, "Look again after this time, for example 5m (default: look once)")
+	c.Flags().DurationVar(&every, "every", 0, "Look again after this time, for example 5m (default: look once, and 5m with --in-cluster)")
 	account.flags(c)
+	in.flags(c)
 	if err := c.MarkFlagRequired("fleet"); err != nil {
 		panic(err)
 	}

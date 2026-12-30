@@ -80,9 +80,14 @@ func (c *Cluster) HasNamespaces(ctx context.Context, names []string) error {
 // Installed lists the namespaces in which an account of the controller has
 // rights, by the namespace of that account.
 func (c *Cluster) Installed(ctx context.Context) (map[string][]string, error) {
-	list, err := c.dyn.Resource(bindings).List(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + deploy.Name})
+	return c.RightsOf(ctx, deploy.Name)
+}
+
+// RightsOf is Installed for another account of ours.
+func (c *Cluster) RightsOf(ctx context.Context, account string) (map[string][]string, error) {
+	list, err := c.dyn.Resource(bindings).List(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + account})
 	if err != nil {
-		return nil, fmt.Errorf("looking for the controller's rights: %w", err)
+		return nil, fmt.Errorf("looking for the rights of %s: %w", account, err)
 	}
 	out := map[string][]string{}
 	for i := range list.Items {
@@ -91,10 +96,10 @@ func (c *Cluster) Installed(ctx context.Context) (map[string][]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if b.GetName() != deploy.Name || len(subjects) != 1 {
+		if b.GetName() != account || len(subjects) != 1 {
 			continue // not one that install made
 		}
-		if s, ok := subjects[0].(map[string]any); ok && s["kind"] == "ServiceAccount" && s["name"] == deploy.Name {
+		if s, ok := subjects[0].(map[string]any); ok && s["kind"] == "ServiceAccount" && s["name"] == account {
 			home, _ := s["namespace"].(string)
 			out[home] = append(out[home], b.GetNamespace())
 		}
@@ -120,10 +125,10 @@ func (c *Cluster) Apply(ctx context.Context, objs []*unstructured.Unstructured) 
 	return nil
 }
 
-// rolledOut reports whether the Deployment runs as it was asked for last, and
+// Runs reports whether a Deployment runs as it was asked for last, and
 // no older Pod of it is left.
-func (c *Cluster) rolledOut(ctx context.Context, home string) (bool, error) {
-	o, err := c.dyn.Resource(deployments).Namespace(home).Get(ctx, deploy.Name, metav1.GetOptions{})
+func (c *Cluster) Runs(ctx context.Context, home, name string) (bool, error) {
+	o, err := c.dyn.Resource(deployments).Namespace(home).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return false, err
 	}
@@ -139,7 +144,7 @@ func (c *Cluster) rolledOut(ctx context.Context, home string) (bool, error) {
 // Works reports whether the controller runs, and has looked at the desktops of
 // all these namespaces since before was read.
 func (c *Cluster) Works(ctx context.Context, home string, spaces []string, before map[string]Status) (bool, error) {
-	if done, err := c.rolledOut(ctx, home); err != nil || !done {
+	if done, err := c.Runs(ctx, home, deploy.Name); err != nil || !done {
 		return false, err
 	}
 	now, err := c.ReadStatus(ctx, home)

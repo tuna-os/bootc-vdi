@@ -108,12 +108,16 @@ func (c *Cluster) Publisher(home string) func(context.Context, desk.Report) erro
 	}
 }
 
+// ErrNoController is what ReadStatus says when nothing was ever installed. Pools with
+// a new desktop for each session need no controller.
+var ErrNoController = errors.New("the controller is not installed")
+
 // ReadStatus reads what all controllers with this home have published, by
 // namespace. A report that is broken does not hide the others.
 func (c *Cluster) ReadStatus(ctx context.Context, home string) (map[string]Status, error) {
 	o, err := c.dyn.Resource(configMaps).Namespace(home).Get(ctx, StatusName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("the controller is not installed in namespace %s: run corral bootc-vdi install", home)
+		return nil, fmt.Errorf("%w in namespace %s: run corral bootc-vdi install", ErrNoController, home)
 	}
 	if err != nil {
 		return nil, err

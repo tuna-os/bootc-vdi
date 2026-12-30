@@ -2,7 +2,7 @@ name: release
 
 # Releases main without a maintainer. Once a day, and when release notes land on
 # main, scripts/next-release.sh decides whether a release is due and its version.
-# When the checks have passed, this publishes the controller's image, the plugin and
+# When the checks have passed, this publishes the two images, the plugin and
 # the index that Corral installs it from. The tag comes last, together with the
 # release, so a run that failed is tried again the next day.
 #
@@ -86,7 +86,7 @@ jobs:
       - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         id: syft
 
-      - name: Image for both architectures
+      - name: Images for both architectures
         id: image
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,18 +94,24 @@ jobs:
         run: |
           docker login ghcr.io --username "$GH_USER" --password-stdin <<<"$GH_TOKEN"
           docker buildx create --use
-          docker buildx build --platform linux/amd64,linux/arm64 --provenance=mode=max --sbom=true \
-            --build-arg "VERSION=${VERSION#v}" --tag "$IMAGE:$VERSION" \
-            --metadata-file built.json --push --file Containerfile .
-          image=$IMAGE@$(jq -er '."containerimage.digest"' built.json)
-          cosign sign "$image"
-          cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$image" >/dev/null
-          echo "ref=$image" >>"$GITHUB_OUTPUT"
+          # publish NAME FILE OUTPUT
+          publish() {
+            docker buildx build --platform linux/amd64,linux/arm64 --provenance=mode=max --sbom=true \
+              --build-arg "VERSION=${VERSION#v}" --tag "$1:$VERSION" \
+              --metadata-file built.json --push --file "$2" .
+            image=$1@$(jq -er '."containerimage.digest"' built.json)
+            cosign sign "$image"
+            cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$image" >/dev/null
+            echo "$3=$image" >>"$GITHUB_OUTPUT"
+          }
+          publish "$IMAGE" Containerfile ref
+          publish "$IMAGE-follow" Containerfile.follow follow
 
       - name: Plugin, YAML and index
         env:
           REF: ${{ steps.image.outputs.ref }}
-        run: scripts/release.sh "$VERSION" "$REF" dist
+          FOLLOW: ${{ steps.image.outputs.follow }}
+        run: scripts/release.sh "$VERSION" "$REF" "$FOLLOW" dist
 
       - name: Sign, and verify before anything is published
         env:

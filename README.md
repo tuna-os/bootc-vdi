@@ -8,19 +8,32 @@ Virtual desktops from one bootc image, that keep themselves up to date.
 - [Corral](https://github.com/tuna-os/corral) knows who uses which desktop, and
   shows its screen.
 
-This project connects the three: desktops join Flight Control by themselves, and
-an update waits while a person uses the desktop.
+This project connects the three: you change the image of a fleet, and people get it
+the next time they sign in. Nothing restarts in front of a person.
 
 **Status:** early. The plugin works in the test cluster below, and nobody runs it
 for real yet that we know of.
 
+## Which kind of pool
+
+| | A new desktop for each session | A desktop that a person keeps |
+|---|---|---|
+| Make it with | `--ephemeral --accounts --home-size 20Gi` | none of these |
+| Files | In the home folder, on a disk that follows the person | On the desktop |
+| What a person installs in the system | Is gone at the next session | Stays |
+| A new image comes | With the next session | In the desktop, while nobody uses it |
+| In Flight Control | The fleet only, and no devices | Each desktop is a device |
+| This project runs | `follow`, which builds the template | The controller |
+
+**Begin with the first one.** Every session starts from the image that you tested, and a
+broken desktop is repaired by signing in again. Take the second one for people who
+change their system, such as developers.
+
 ## Use it
 
 You need KubeVirt with snapshots, Flight Control 1.4 with Kubernetes sign-in in
-the same cluster, and Corral. The image needs Flight Control's agent, in the
-version of your service, and cloud-init. `scripts/kind.sh` has such an image.
-If your registry needs a sign-in or has its own CA, the image needs those too:
-each desktop pulls its updates itself.
+the same cluster, and a Corral that is newer than 0.10.0: older ones have no `--allow`,
+`--everybody` or `--accounts`.
 
 1. Install the plugin. Corral then takes only files that this repository's release
    workflow has signed, also for updates:
@@ -34,46 +47,64 @@ each desktop pulls its updates itself.
    corral plugin install tuna-os/bootc-vdi --accept-permissions
    ```
 
-2. Install the controller. Name the namespace of your pools:
+2. Let people get desktops in Corral's web page. Two settings of `corral web` do that,
+   and both are off at first:
 
-   ```sh
-   corral bootc-vdi install --namespace corral-vms
-   ```
+   - `CORRAL_VDI_BROKER=1` turns the desktops on.
+   - `CORRAL_ADMINS` names the admins. **Without it, everybody is an admin**, and can
+     open every screen. Pools with accounts do not work until it is set.
 
-   The plugin knows the image of its own release. It finds Flight Control and copies its CA, shows what the controller may do,
-   and asks. For GitOps, `--dry-run` prints the YAML, which is that of
-   [`deploy/`](deploy/). For pools in more namespaces, name them all:
-   `--namespace desks,labs`. Flags for the controller come after `--`, for
-   example `-- --parallel=5`.
+   People sign in through what is in front of Corral:
+   [Corral's page](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#self-service-broker)
+   has the ways to do that.
 
-3. Make a fleet in Flight Control with your image. Its selector must have both
-   labels. The second one is how updates wait for people:
+3. Make a fleet in Flight Control with your image:
 
    ```yaml
-   selector:
-     matchLabels:
-       corral.dev/pool: office
-       corral.dev/updates: "on"
+   apiVersion: flightctl.io/v1beta1
+   kind: Fleet
+   metadata: {name: office}
+   spec:
+     selector: {matchLabels: {corral.dev/pool: office, corral.dev/updates: "on"}}
+     template:
+       spec:
+         os: {image: registry.example.com/desktop:2026-12-29}
    ```
 
-4. Make the pool, and let it join:
+4. Make the pool, and say who may use it: `--allow` names a login or a group, once for
+   each. `--everybody` lets in everybody who signs in.
 
    ```sh
-   corral vdi pool create office --image registry.example.com/desktop:stable --size 25
-   flightctl certificate request --expiration 365d > agent.yaml
-   corral bootc-vdi join office --fleet office --agent-config agent.yaml
-   rm agent.yaml
+   corral vdi pool create office --image registry.example.com/desktop:2026-12-29 --size 25 \
+     --ephemeral --accounts --home-size 20Gi --allow group:office
    ```
 
-The controller starts each free desktop, lets it in, gives it the fleet's version
-and stops it. After that you only change the fleet.
+   `--accounts` signs each person in to GNOME with an account of their own. It needs an
+   image with GDM, and is a
+   [Preview](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#accounts) in Corral.
+
+5. Let the pool follow the fleet. This runs in the cluster and goes on without you:
+
+   ```sh
+   corral bootc-vdi follow office --fleet office --in-cluster
+   ```
+
+After that you only change the image in the fleet, best from Git. Flight Control shows
+no devices for this fleet, and that is right: these desktops live for hours and do not
+join. `corral bootc-vdi status` shows them, with the image of each.
+
+For desktops that people keep, do steps 1 to 3 and then
+[this](#desktops-that-people-keep).
+
+## Commands
 
 | Command | What it does |
 |---|---|
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
+| `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
+| `corral bootc-vdi hours POOL "mon-fri 20:00-06:00 Europe/Berlin"` | Updates of the pool begin [in these hours](#when-updates-may-begin) only. `any` takes them away |
 | `corral bootc-vdi update-now DESKTOP` | Updates a desktop although a person has it. It restarts |
 | `corral bootc-vdi limit POOL 7d` | Updates of the pool wait for a person for 7 days at most. `none` takes the limit away |
-| `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
 | `corral bootc-vdi scan IMAGE` | Looks for [known vulnerabilities](#known-vulnerabilities-in-an-image) before a fleet gets the image |
 | `corral bootc-vdi clean` | Removes the devices of deleted desktops from Flight Control |
 | `corral bootc-vdi uninstall` | Takes the controller and its rights away |
@@ -91,7 +122,75 @@ images** come from this plugin. A person whose desktop has an update waiting see
 **Update** beside it. That button needs Corral 0.10.0; `update-now` does the same
 without it.
 
-What happens to a desktop:
+## A new desktop for each session
+
+```sh
+corral bootc-vdi follow office --fleet office --in-cluster
+```
+
+- When the fleet has another image, Corral builds a new template from it. Then it
+  makes the free desktops again. One that a person uses changes when they leave.
+- If the build fails, the pool keeps its image and `corral bootc-vdi status` says why.
+  `follow` tries that image again after an hour, and another one at once.
+- Only the image counts. Other settings of the fleet do not reach these desktops, and
+  its `updateSchedule` does not count either: no desktop restarts under a person.
+- Give each image a tag or a digest of its own. `follow` does not see that a tag such as
+  `latest` has moved.
+- Corral does not delete the old template, so you can go back. Delete it when you do
+  not need it.
+
+**Its account is strong.** To build a template is to run a VM. So who has this account
+can run any program in the namespace of the pools, and read the Secrets there. Keep
+other things out of that namespace. In Flight Control the account can read fleets, and
+nothing else. The controller does not get these rights, and this account cannot touch
+a device. The command shows all of it and asks first; `--dry-run` prints the YAML.
+
+Without `--in-cluster` it looks once, with your own accounts in Kubernetes and in Flight
+Control. That is good for the pipeline that changes the fleet. `--every 5m` goes on
+until you stop it.
+
+## Desktops that people keep
+
+The image needs Flight Control's agent, in the version of your service, and cloud-init.
+`scripts/kind.sh` has such an image. If your registry needs a sign-in or has its own CA,
+the image needs those too: each desktop pulls its updates itself.
+
+1. Install the controller. Name the namespace of your pools:
+
+   ```sh
+   corral bootc-vdi install --namespace corral-vms
+   ```
+
+   The plugin knows the image of its own release. It finds Flight Control and copies its
+   CA, shows what the controller may do, and asks. For GitOps, `--dry-run` prints the
+   YAML, which is that of [`deploy/`](deploy/). For pools in more namespaces, name them
+   all: `--namespace desks,labs`. Flags for the controller come after `--`, for example
+   `-- --parallel=5`.
+
+2. Make the pool, and let it join:
+
+   ```sh
+   corral vdi pool create devs --image registry.example.com/desktop:stable --size 25 \
+     --allow group:devs
+   flightctl certificate request --expiration 365d > agent.yaml
+   corral bootc-vdi join devs --fleet devs --agent-config agent.yaml
+   rm agent.yaml
+   ```
+
+The controller starts each free desktop, lets it in, gives it the fleet's version
+and stops it. After that you only change the fleet.
+
+`join` also prepares the template of the pool. So the pool can grow, by hand or by
+itself, and new desktops join like the first ones. If `join` says that it could not
+prepare the template, run it again after the pool grew: `status` shows desktops that
+wait for it as **not joined**.
+
+**The fleet looks empty in Flight Control most of the time.** A desktop is in it only
+while it updates: that is how updates wait for people, and why the selector of the fleet
+must have `corral.dev/updates: "on"`. To see all desktops of a pool there, look for the
+label `corral.dev/pool`, or use `corral bootc-vdi status`.
+
+### What happens to a desktop
 
 - **Nobody has it:** the controller reserves it, updates it and gives it back. Two
   of a pool at a time (`--parallel`). Nobody can get it in that time.
@@ -105,6 +204,25 @@ What happens to a desktop:
 - **The update fails:** Flight Control's agent goes back to the old version. That
   desktop stays reserved, no other desktop of the pool starts that version, and
   the next change of the fleet repairs it.
+
+### When updates may begin
+
+A desktop updates as soon as nobody uses it, also at noon. To keep that out of the
+working day, give the pool hours:
+
+```sh
+corral bootc-vdi hours devs "mon-fri 20:00-06:00 Europe/Berlin"
+```
+
+The days are those on which the hours begin. An update that began in the hours may end
+after them. These do not wait: a new desktop that joins, a person who says yes, and a
+desktop whose [last day](#a-last-day-for-updates) has come.
+
+An `updateSchedule` in the fleet works too, and is stricter, because the agent in the
+desktop goes by it: then a yes and a last day wait as well. Name its `timeZone`. A
+person's desktop that starts its update and misses the schedule goes back to them, and
+installs the update in the next one if it runs then. So use one of the two, and
+take `hours` unless the fleet has other devices too.
 
 ### A last day for updates
 
@@ -125,29 +243,21 @@ pool has a limit unless you set one.
 This needs a Corral that is newer than 0.10.0. An older one shows no date, and
 removes it from the claim, so nothing is forced.
 
-### A new desktop for each session
+### The credential of a pool ends
 
-The desktops of a pool made with `--ephemeral` live for hours, so they do not join
-Flight Control. They get the image of a fleet another way:
+New desktops join with the credential that you gave to `join`, and it has an end date.
+`status` and Corral's screens warn 30 days before. Make a new one and run `join`
+again: it replaces the old one. Desktops that have joined do not need it.
 
-```sh
-corral bootc-vdi follow kiosk --fleet kiosk --every 5m
-```
+### Desktops that were deleted
 
-- When the fleet has another image, Corral builds a new template from it. Then it
-  makes the free desktops again. One that a person uses changes when they leave.
-- If the build fails, the pool keeps its image and `corral bootc-vdi status` says why.
-  `follow` tries that image again after an hour, and another one at once.
-- Without `--every` it looks once. That is good for the pipeline that changes the fleet.
-- It runs with your accounts in Kubernetes and in Flight Control, until you stop it. The
-  controller does not do this: it has no right to build images or make VMs.
-- Only the image counts. Other settings of the fleet do not reach these desktops.
-- Give each image a tag or a digest of its own. `follow` does not see that a tag such as
-  `latest` has moved.
-- Corral does not delete the old template, so you can go back. Delete it when you do
-  not need it.
+Their devices stay in Flight Control, because the controller has no right to
+delete a device. `status` shows them as **VM deleted**. `clean` removes them with
+your own account: the sign-in of the `flightctl` command, or `--server` and
+`--token-file`. It asks first. Before it removes a device, it looks again for the
+VM, and it stops if it cannot tell.
 
-### Known vulnerabilities in an image
+## Known vulnerabilities in an image
 
 ```sh
 corral bootc-vdi scan registry.example.com/desktop:v2 --fleet office
@@ -197,23 +307,9 @@ What it misses, tried in December 2026 on bootc images:
 [Trivy](https://trivy.dev) did not see which system is in any of the five images that we
 tried, so it checked none of their system packages, and still ended well.
 
-### The credential of a pool ends
+## Uninstall
 
-New desktops join with the credential from step 4, and it has an end date.
-`status` and Corral's screens warn 30 days before. Make a new one and run `join`
-again: it replaces the old one. Desktops that have joined do not need it.
-
-### Desktops that were deleted
-
-Their devices stay in Flight Control, because the controller has no right to
-delete a device. `status` shows them as **VM deleted**. `clean` removes them with
-your own account: the sign-in of the `flightctl` command, or `--server` and
-`--token-file`. It asks first. Before it removes a device, it looks again for the
-VM, and it stops if it cannot tell.
-
-### Uninstall
-
-`uninstall` lets the controller finish the updates that have begun, and then
+`uninstall` removes what follows a fleet in the cluster, with its account. It lets the controller finish the updates that have begun, and then
 removes it and its rights. Desktops, claims and devices stay. A desktop whose
 last update failed stays reserved, and the command says how to give it back.
 
@@ -229,11 +325,13 @@ scripts/kind.sh up      # cluster, KubeVirt, Flight Control, a registry
 scripts/kind.sh image   # a bootc desktop image with the agent
 scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
 scripts/kind.sh test    # people come and go while the image changes, then uninstall
+scripts/kind.sh fresh   # a pool with a new desktop for each session
+scripts/kind.sh desktop # the same with real GNOME desktops, accounts and home disks
 scripts/kind.sh down
 ```
 
-You need Linux with KVM, about 12 GB of memory, 60 GB of disk, and docker,
-kubectl, kind, helm, jq, git, go and podman. The script uses `sudo` for podman
+You need Linux with KVM, about 12 GB of memory, 100 GB of disk, and docker,
+kubectl, kind, helm, jq, git, go, node and podman. The script uses `sudo` for podman
 and for one line in `/etc/hosts`. It is for tests only. The `kind` workflow runs
 the same script.
 
@@ -247,7 +345,7 @@ passed:
 - otherwise a week after the last release, as the next patch version, if something
   that it ships has changed
 
-It publishes the controller's image, the plugin for Linux and macOS on amd64 and
+It publishes the images of the controller and of `follow --in-cluster`, the plugin for Linux and macOS on amd64 and
 arm64, checksums, and an index for `corral marketplace add`. The workflow signs all
 of them with Sigstore. To pause it, disable it in the Actions tab.
 
