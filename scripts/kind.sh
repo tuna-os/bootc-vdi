@@ -7,6 +7,7 @@
 #   scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
 #   scripts/kind.sh test    # people come and go while the image changes
 #   scripts/kind.sh closed  # a new cluster that never had internet, after up
+#   scripts/kind.sh disk    # a pool from a finished disk in our registry, after closed
 #   scripts/kind.sh fresh   # a pool with a new desktop for each session
 #   scripts/kind.sh desktop # the same with a real desktop: GNOME, accounts and
 #                           # home disks. It makes its own image
@@ -24,6 +25,7 @@ CLUSTER=${CLUSTER:-bootc-vdi}
 KUBEVIRT_VERSION=${KUBEVIRT_VERSION:-v1.8.2}
 FLIGHTCTL_VERSION=${FLIGHTCTL_VERSION:-1.4.2}
 CSI_VERSION=${CSI_VERSION:-v1.18.0}
+CDI_VERSION=${CDI_VERSION:-v1.62.0}
 SNAPSHOTTER_VERSION=${SNAPSHOTTER_VERSION:-v8.7.1}
 GRYPE_VERSION=${GRYPE_VERSION:-0.124.0}
 BASE_IMAGE=${BASE_IMAGE:-quay.io/centos-bootc/centos-bootc:stream9}
@@ -1064,6 +1066,40 @@ closed() {
   ok "all is installed without internet"
 }
 
+# disk: a template from a finished disk in our registry, as Windows needs it. This disk is
+# a small Linux. The importer of KubeVirt puts it on a volume, and it comes from our
+# registry too.
+imported() { [ "$(kubectl -n "$NS" get datavolume "$1" -o jsonpath='{.status.phase}')" = Succeeded ]; }
+is_up() { grep -q 'login:' <<<"$(serial "$1")"; }
+disk() {
+  local POOL=disk from=https://github.com/kubevirt/containerized-data-importer/releases/download/$CDI_VERSION
+  local reg image name
+  say "A pool from a finished disk in our registry"
+  [ -f "$WORK/builder" ] || fail "disk needs closed"
+  desks_space
+  reg=$(registry)
+  curl -fsSL --retry 5 --retry-all-errors -o "$WORK/cdi.yaml" "$from/cdi-operator.yaml"
+  while read -r image; do
+    skopeo_to "docker://$image" "$reg/$image"
+  done < <(grep -oE 'quay\.io/kubevirt/cdi-[a-z]+:v[0-9.]+' "$WORK/cdi.yaml" | sort -u)
+  kubectl create -f "$WORK/cdi.yaml" >/dev/null
+  kubectl create -f "$from/cdi-cr.yaml"
+  kubectl wait cdi/cdi --for condition=Available --timeout=10m
+  skopeo_to docker://quay.io/kubevirt/cirros-container-disk-demo:latest "$reg/disks/small:1"
+  name=$reg/disks/small@$(<"$WORK/digest")
+
+  corral create disk-template --kubevirt -n "$NS" --import "docker://$name" --disk 1Gi --mem 256M --cpu 1 \
+    --storage-class csi-hostpath-sc
+  until_ok 600 "the disk came from our registry, by digest" imported disk-template-disk
+  vdi pool create "$POOL" --from disk-template --size 1 --ephemeral --everybody
+  virtctl start disk-1 -n "$NS"
+  until_ok 600 "a desktop made from it is up" is_up disk-1
+  is_from disk-1 disk-template || fail "the desktop is from $(made_from disk-1)"
+  vdi pool delete "$POOL"
+  kubectl -n "$NS" delete vm disk-template
+  kubectl -n "$NS" delete datavolume disk-template-disk
+}
+
 down() {
   local net
   net=$(kind_net 2>/dev/null) && sudo iptables -D DOCKER-USER -s "$net" ! -d "$net" -j REJECT 2>/dev/null || true
@@ -1082,8 +1118,9 @@ case ${1:-} in
   pool) pool ;;
   test) test_all ;;
   closed) closed ;;
+  disk) disk ;;
   fresh) fresh ;;
   desktop) desktop ;;
   down) down ;;
-  *) sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,21s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
