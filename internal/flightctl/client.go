@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -141,6 +143,7 @@ type Client struct {
 	base string
 	cfg  Config
 	http *http.Client
+	gap  time.Duration // before the second try; it doubles
 }
 
 // New makes a client. The certificate of the server is always checked.
@@ -167,7 +170,7 @@ func New(cfg Config) (*Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
 	return &Client{
-		base: strings.TrimRight(cfg.Server, "/"), cfg: cfg,
+		base: strings.TrimRight(cfg.Server, "/"), cfg: cfg, gap: 500 * time.Millisecond,
 		http: &http.Client{
 			Transport: transport, Timeout: 30 * time.Second,
 			// The token must not follow a redirect to another place.
@@ -178,7 +181,61 @@ func New(cfg Config) (*Client, error) {
 
 const maxAnswer = 64 << 20
 
+const (
+	tries      = 3
+	longestGap = 10 * time.Second // also when the server asks for more
+)
+
+// call tries again when the server is busy or away for a moment. Every call here
+// may come twice without harm, except that only a read or a change of labels is
+// sent again when nobody knows whether the first one arrived.
 func (c *Client) call(ctx context.Context, method, path, contentType string, body, into any) error {
+	for try := 1; ; try++ {
+		err := c.once(ctx, method, path, contentType, body, into)
+		gap, again := retryIn(method, err, c.gap<<(try-1))
+		if !again || try == tries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(gap):
+		}
+	}
+}
+
+// answerError is an answer that says no.
+type answerError struct {
+	text  string
+	code  int
+	after time.Duration // when the server wants the next try; 0: it did not say
+}
+
+func (e *answerError) Error() string { return e.text }
+
+// retryIn says whether to try again after err, and when.
+func retryIn(method string, err error, gap time.Duration) (time.Duration, bool) {
+	gap += rand.N(gap/2 + 1) //nolint:gosec // so that not all come back at once
+	twice := method == http.MethodGet || method == http.MethodPatch
+	var answer *answerError
+	if errors.As(err, &answer) {
+		if answer.after > 0 {
+			gap = answer.after
+		}
+		switch answer.code {
+		case http.StatusTooManyRequests:
+			return min(gap, longestGap), true
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return min(gap, longestGap), twice
+		}
+		return 0, false
+	}
+	// No answer. After a timeout, the next try would take as long again.
+	var lost *url.Error
+	return gap, twice && errors.As(err, &lost) && !lost.Timeout() && !errors.Is(err, context.Canceled)
+}
+
+func (c *Client) once(ctx context.Context, method, path, contentType string, body, into any) error {
 	var payload io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -225,7 +282,11 @@ func (c *Client) call(ctx context.Context, method, path, contentType string, bod
 	case res.StatusCode == http.StatusNotFound:
 		return fmt.Errorf("%s: %w", path, ErrNotFound)
 	case res.StatusCode < 200 || res.StatusCode > 299:
-		return fmt.Errorf("%s %s: %s: %s", method, path, res.Status, message(data))
+		seconds, _ := strconv.Atoi(res.Header.Get("Retry-After")) //nolint:errcheck // a date or nothing: our own time
+		return &answerError{
+			text: fmt.Sprintf("%s %s: %s: %s", method, path, res.Status, message(data)),
+			code: res.StatusCode, after: time.Duration(max(0, min(seconds, 3600))) * time.Second,
+		}
 	case into == nil:
 		return nil
 	}

@@ -85,3 +85,33 @@ func TestServeEnds(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestWaits(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := New(func() time.Time { return now }, []string{"desks"})
+	leader := false
+	m.Wait(func() bool { return leader })
+	get := func(path string, code int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		m.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != code {
+			t.Errorf("%s is %d: %s", path, w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	get("/readyz", 503) // nobody works
+	leader = true
+	now = now.Add(24 * time.Hour)
+	get("/readyz", 200)
+	get("/healthz", 200)
+	if got := get("/metrics", 200); !strings.Contains(got, "\nbootc_vdi_leader 0\n") || strings.Contains(got, "desktops") {
+		t.Error(got)
+	}
+	m.Lead() // after a day: it does not hang
+	get("/healthz", 200)
+	get("/readyz", 503)
+	if got := get("/metrics", 200); !strings.Contains(got, "\nbootc_vdi_leader 1\n") {
+		t.Error(got)
+	}
+}

@@ -25,7 +25,8 @@ permissions:
 
 concurrency:
   group: kind-${{ github.ref }}
-  cancel-in-progress: true
+  # On main, a run that has begun always ends.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   part:
@@ -50,7 +51,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: false
+          cache: ${{ github.event_name != 'pull_request' }} # not for forks
       - name: Install the tools
         run: |
           curl -fsSLo kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
@@ -98,7 +99,8 @@ jobs:
           kubectl get vm,vmi,pvc,volumesnapshot,vmclone,vmsnapshot,vmrestore,lease -n desks
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
           kubectl -n desks logs -l kubevirt.io=virt-launcher -c guest-console-log --tail=400 --prefix
-          kubectl -n bootc-vdi logs deployment/bootc-vdi --tail=300
+          kubectl -n bootc-vdi get lease bootc-vdi -o yaml
+          kubectl -n bootc-vdi logs -l app.kubernetes.io/name=bootc-vdi --tail=300 --prefix
           kubectl -n bootc-vdi logs -l app.kubernetes.io/name=bootc-vdi-follow --tail=300 --prefix
           kubectl -n bootc-vdi get configmap bootc-vdi-status -o jsonpath='{.data}'
           XDG_CONFIG_HOME="$HOME/.cache/bootc-vdi-kind/config" "$HOME/.cache/bootc-vdi-kind/bin/flightctl" get devices -o json |

@@ -38,6 +38,7 @@ type space struct {
 type Monitor struct {
 	now    func() time.Time
 	mu     sync.Mutex
+	waits  func() bool // while another controller works: whether there is one
 	spaces map[string]*space
 }
 
@@ -48,6 +49,30 @@ func New(now func() time.Time, namespaces []string) *Monitor {
 		m.spaces[ns] = &space{ended: now()}
 	}
 	return m
+}
+
+// Wait says that this controller only waits, until Lead. leader reports whether
+// there is another one that works.
+func (m *Monitor) Wait(leader func() bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.waits = leader
+}
+
+// Lead says that this controller works from now on.
+func (m *Monitor) Lead() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.waits = nil
+	for _, s := range m.spaces {
+		s.ended = m.now()
+	}
+}
+
+func (m *Monitor) waiting() func() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.waits
 }
 
 // Round notes the end of a round in a namespace of New.
@@ -91,8 +116,25 @@ func (m *Monitor) Handler() http.Handler {
 		}
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", check("hangs in", hangs, func(s *space) time.Time { return s.ended }))
-	mux.HandleFunc("GET /readyz", check("sees nothing in", blind, func(s *space) time.Time { return s.seen }))
+	healthy := check("hangs in", hangs, func(s *space) time.Time { return s.ended })
+	ready := check("sees nothing in", blind, func(s *space) time.Time { return s.seen })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if m.waiting() != nil {
+			fmt.Fprintln(w, "waits") //nolint:errcheck // who asked is gone
+			return
+		}
+		healthy(w, r)
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		switch leader := m.waiting(); {
+		case leader == nil:
+			ready(w, r)
+		case leader():
+			fmt.Fprintln(w, "waits") //nolint:errcheck // who asked is gone
+		default:
+			http.Error(w, "no controller works", http.StatusServiceUnavailable)
+		}
+	})
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		io.WriteString(w, m.metrics()) //nolint:errcheck // who asked is gone
@@ -108,6 +150,15 @@ func (m *Monitor) metrics() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out strings.Builder
+	leads := 1
+	if m.waits != nil {
+		leads = 0
+	}
+	fmt.Fprintf(&out, "# HELP bootc_vdi_leader Whether this controller works (1) or waits for another one to end (0).\n"+
+		"# TYPE bootc_vdi_leader gauge\nbootc_vdi_leader %d\n", leads)
+	if leads == 0 {
+		return out.String() // the one that works knows the rest
+	}
 	names := slices.Sorted(maps.Keys(m.spaces))
 	metric := func(name, kind, help string, lines func(ns string, s *space, line func(labels string, value int64))) {
 		fmt.Fprintf(&out, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)

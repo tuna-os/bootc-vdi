@@ -36,6 +36,7 @@ type Cluster struct {
 	ns  string
 	dyn dynamic.Interface
 	sub *rest.RESTClient // KubeVirt's start and stop
+	cfg *rest.Config
 	now func() time.Time
 }
 
@@ -54,7 +55,7 @@ func Connect(kubeContext, namespace string) (*Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Cluster{ns: namespace, dyn: dyn, sub: client, now: time.Now}, nil
+	return &Cluster{ns: namespace, dyn: dyn, sub: client, cfg: cfg, now: time.Now}, nil
 }
 
 // powerClient is for the start and stop of VMs. KubeVirt does not say what those

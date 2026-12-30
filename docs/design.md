@@ -173,6 +173,10 @@ two pools is left alone, because the desktops of the other one would join too.
 The controller keeps nothing in memory that it needs: the Lease and the labels of
 the device say where it was, so it can restart at any time.
 
+Two controllers run, and one of them works: it holds the Lease `bootc-vdi` in their
+namespace. When it cannot renew that for 20 seconds, it stops. Another one takes over
+after 30 at the earliest, so there are never two at work, which would let too many desktops update.
+
 If Flight Control does not answer, the controller gives back each desktop that it
 borrowed and did not start yet, so nobody waits for a server that is away. An
 update that has begun goes on when Flight Control answers again. Until then its

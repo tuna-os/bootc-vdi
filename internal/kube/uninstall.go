@@ -140,7 +140,7 @@ func (c *Cluster) delete(ctx context.Context, all []object) error {
 func (c *Cluster) Remove(ctx context.Context, home string, spaces []string) error {
 	all := []object{
 		{roles, home, StatusName}, {bindings, home, StatusName},
-		{configMaps, home, StatusName}, {configMaps, home, deploy.CAName}, {accounts, home, deploy.Name},
+		{configMaps, home, StatusName}, {configMaps, home, deploy.CAName}, {leases, home, deploy.Name}, {accounts, home, deploy.Name},
 	}
 	for _, ns := range spaces {
 		// The binding last: it is how the next try finds the namespace.

@@ -28,7 +28,7 @@ func TestSameAsTheFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = slices.DeleteFunc(got, func(o *unstructured.Unstructured) bool { return o.GetName() == CAName })
-	if len(got) != len(want) || len(want) != 10 {
+	if len(got) != len(want) || len(want) != 11 {
 		t.Fatalf("%d objects, the files have %d", len(got), len(want))
 	}
 	for i := range want {
@@ -106,6 +106,7 @@ func TestRights(t *testing.T) {
 		"namespace corral-vms: update virtualmachines/start, virtualmachines/stop (subresources.kubevirt.io)",
 		"namespace corral-vms: list, create, update, patch, delete leases (coordination.k8s.io)",
 		"namespace bootc-vdi: patch configmaps, only bootc-vdi-status",
+		"namespace bootc-vdi: get, update leases (coordination.k8s.io), only bootc-vdi",
 		"namespace flightctl: list enrollmentrequests (flightctl.io)",
 		"namespace flightctl: update enrollmentrequests/approval (flightctl.io)",
 		"namespace flightctl: list, patch devices (flightctl.io)",

@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: showcase-${{ github.ref }}
-  cancel-in-progress: true
+  # On main, a run that has begun always ends.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   record:
@@ -26,7 +27,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: false
+          cache: ${{ github.event_name != 'pull_request' }} # not for forks
       - name: Install the tools
         run: |
           curl -fsSLo kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
