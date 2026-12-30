@@ -14,7 +14,8 @@ image and no licence for one. **Tracks:** [#31](https://github.com/tuna-os/bootc
    clones of the template. No desktop pulls the image.
 4. **We publish no Windows image, and no part of one.** At most a recipe.
 5. **For a site without internet, the list of what to bring is part of a release.** We write
-   no mirror tool: `skopeo` and `oras` copy images.
+   no mirror tool: `oras cp -r` copies an image with its signature. `skopeo copy` and
+   `cosign copy` leave signatures like ours behind.
 
 ## Windows: what works and what is missing
 

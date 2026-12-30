@@ -131,7 +131,9 @@ Where the files of a person are, what a kiosk keeps, and what to back up:
 [docs/backup.md](docs/backup.md).
 
 No internet in the cluster? Each release has `images.txt`: what to copy to your registry, and
-the flag that takes the name of the copy. Has your registry a certificate of your own CA?
+the flag that takes the name of the copy. Copy with
+`oras cp -r`, so that the signatures come along: `cosign copy` leaves them behind. Has your
+registry a certificate of your own CA?
 `create` and `follow --in-cluster` take it with `--registry-ca ca.pem`.
 
 Windows desktops, and a site without internet: what works, and what we do not know, is in

@@ -75,7 +75,9 @@ unset TUF_ROOT TUF_MIRROR
 
 # All of it with no way out: a copy of the image and of its signature in a registry
 # inside, the data and the keys as files.
-cosign copy --allow-insecure-registry "$ours" "${desk%/desk}/bootc-vdi:copy" >/dev/null 2>&1
+# Not with cosign copy: it leaves signatures like ours behind.
+docker run --rm --network host ghcr.io/oras-project/oras:v1.3.0 cp -r --to-plain-http "$ours" "${desk%/desk}/bootc-vdi:copy" > "$dir/out" 2>&1 ||
+  { cat "$dir/out"; echo "FAIL - the copy"; exit 1; }
 docker network create --internal "$net" >/dev/null
 alone=$(docker run -d --network "$net" --volumes-from "$registry" registry:3)
 inside() { # COMMAND...
