@@ -1070,6 +1070,14 @@ closed() {
 # a small Linux. The importer of KubeVirt puts it on a volume, and it comes from our
 # registry too.
 imported() { [ "$(kubectl -n "$NS" get datavolume "$1" -o jsonpath='{.status.phase}')" = Succeeded ]; }
+takes_vms() {
+  kubectl -n "$NS" create --dry-run=server -f - <<YAML
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: dry-run}
+spec: {runStrategy: Halted, template: {spec: {domain: {devices: {}, memory: {guest: 128Mi}}}}}
+YAML
+}
 is_up() { grep -q 'login:' <<<"$(serial "$1")"; }
 disk() {
   local POOL=disk from=https://github.com/kubevirt/containerized-data-importer/releases/download/$CDI_VERSION
@@ -1085,6 +1093,8 @@ disk() {
   kubectl create -f "$WORK/cdi.yaml" >/dev/null
   kubectl create -f "$from/cdi-cr.yaml"
   kubectl wait cdi/cdi --for condition=Available --timeout=10m
+  # KubeVirt's API starts again when it sees the importer.
+  until_ok 300 "KubeVirt works with the importer" takes_vms
   skopeo_to docker://quay.io/kubevirt/cirros-container-disk-demo:latest "$reg/disks/small:1"
   name=$reg/disks/small@$(<"$WORK/digest")
 
