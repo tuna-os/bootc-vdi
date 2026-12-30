@@ -68,6 +68,9 @@ images and a good one from its fleet, and people used it. The first runs found t
 things that nobody had listed: the follower could not be told where the image is that makes
 the disks, and Corral took `busybox` from Docker Hub to read the result of a build.
 
+A pool was also made from a finished disk in the registry inside, by digest, and its desktop
+started. That disk was a small Linux one. A Windows desktop would come in the same way.
+
 The node took all images under their own names from the registry inside, with a mirror
 setting of containerd. The computer of the administrator still had internet, for helm and
 the YAML of KubeVirt.
