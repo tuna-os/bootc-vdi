@@ -54,6 +54,8 @@ the same cluster, and a Corral that is newer than 0.10.0: older ones have no `--
    corral bootc-vdi check --ephemeral
    ```
 
+   `flightctl login` signs you in to Flight Control, which the next steps need.
+
 2. Let people get desktops in Corral's web page. Two settings of `corral web` do that,
    and both are off at first:
 
@@ -65,49 +67,48 @@ the same cluster, and a Corral that is newer than 0.10.0: older ones have no `--
    [Corral's page](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#self-service-broker)
    has the ways to do that.
 
-3. Make a fleet in Flight Control with your image:
-
-   ```yaml
-   apiVersion: flightctl.io/v1beta1
-   kind: Fleet
-   metadata: {name: office}
-   spec:
-     selector: {matchLabels: {corral.dev/pool: office, corral.dev/updates: "on"}}
-     template:
-       spec:
-         os: {image: registry.example.com/desktop:2026-12-29}
-   ```
-
-4. Make the pool, and say who may use it: `--allow` names a login or a group, once for
+3. Make the pool, and say who may use it: `--allow` names a login or a group, once for
    each. `--everybody` lets in everybody who signs in.
 
    ```sh
-   corral vdi pool create office --image registry.example.com/desktop:2026-12-29 --size 25 \
+   corral bootc-vdi create office --image registry.example.com/desktop:2026-12-29 --size 25 \
      --ephemeral --accounts --home-size 20Gi --allow group:office
    ```
+
+   It makes a fleet in Flight Control with this image, has Corral build a template and
+   clone the desktops, and installs what gives the pool each new image of the fleet. If
+   it stops half way, run the same command again. It makes nothing twice.
 
    `--accounts` signs each person in to GNOME with an account of their own. It needs an
    image with GDM, and is a
    [Preview](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#accounts) in Corral.
 
-5. Let the pool follow the fleet. This runs in the cluster and goes on without you:
-
-   ```sh
-   corral bootc-vdi follow office --fleet office --in-cluster
-   ```
-
 After that you only change the image in the fleet, best from Git. Flight Control shows
 no devices for this fleet, and that is right: these desktops live for hours and do not
 join. `corral bootc-vdi status` shows them, with the image of each.
 
-For desktops that people keep, do steps 1 to 3 and then
+For desktops that people keep, do steps 1 and 2 and then
 [this](#desktops-that-people-keep).
+
+Do you keep fleets in Git? Then make this one there, and `create` takes it as it is:
+
+```yaml
+apiVersion: flightctl.io/v1beta1
+kind: Fleet
+metadata: {name: office}
+spec:
+  selector: {matchLabels: {corral.dev/pool: office, corral.dev/updates: "on"}}
+  template:
+    spec:
+      os: {image: registry.example.com/desktop:2026-12-29}
+```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `corral bootc-vdi check [POOL --fleet FLEET]` | What is missing before a pool can work, and how to repair it |
+| `corral bootc-vdi create POOL --image IMAGE` | Makes a pool that updates itself, or finishes one that is half made |
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
 | `corral bootc-vdi hours POOL "mon-fri 20:00-06:00 Europe/Berlin"` | Updates of the pool begin [in these hours](#when-updates-may-begin) only. `any` takes them away |
@@ -178,11 +179,17 @@ the image needs those too: each desktop pulls its updates itself.
    all: `--namespace desks,labs`. Flags for the controller come after `--`, for example
    `-- --parallel=5`.
 
-2. Make the pool, and let it join:
+2. Make the pool:
 
    ```sh
-   corral vdi pool create devs --image registry.example.com/desktop:stable --size 25 \
+   corral bootc-vdi create devs --image registry.example.com/desktop:1 --size 25 \
      --allow group:devs
+   ```
+
+   It makes the fleet and the desktops, and gets the credential with which they join. Do
+   you have a pool already? Then get the credential yourself:
+
+   ```sh
    flightctl certificate request --expiration 365d > agent.yaml
    corral bootc-vdi join devs --fleet devs --agent-config agent.yaml
    rm agent.yaml
@@ -256,9 +263,9 @@ removes it from the claim, so nothing is forced.
 
 ### The credential of a pool ends
 
-New desktops join with the credential that you gave to `join`, and it has an end date.
+New desktops join with the credential of `create` or `join`, and it has an end date.
 `status` and Corral's screens warn 30 days before. Make a new one and run `join`
-again: it replaces the old one. Desktops that have joined do not need it.
+with it: it replaces the old one. Desktops that have joined do not need it.
 
 ### Desktops that were deleted
 

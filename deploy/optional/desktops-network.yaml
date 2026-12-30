@@ -5,7 +5,8 @@
 #
 # Corral's screens, terminals, files, Remote Desktop and USB devices all go through
 # KubeVirt, so they work as before. A program that opens the address of a desktop
-# itself does not.
+# itself does not. The proxy that Corral makes to give a VM an address of its own in a
+# tailnet is such a program.
 #
 # Desktops may reach the internet, the names service and Flight Control. Everything
 # else in private networks is closed for them. Is your registry, your file server or
@@ -38,6 +39,12 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: flightctl}
+    # Corral's cache of images, for the VM that builds a template.
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: corral}
+      ports:
+        - {protocol: TCP, port: 5000}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

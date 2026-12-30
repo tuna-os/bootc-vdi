@@ -20,7 +20,7 @@ namespace share it, and `--allow` on a pool only says who gets a desktop from it
 kubectl create namespace design
 kubectl -n design apply -f deploy/optional/desktops-network.yaml
 corral bootc-vdi install --namespace design,labs    # name all of them, each time
-corral vdi pool create studio -n design --image registry.example.com/studio:1 --size 10 --allow group:design
+corral bootc-vdi create studio -n design --image registry.example.com/studio:1 --size 10 --allow group:design
 ```
 
 ## People and groups
@@ -31,7 +31,7 @@ corral vdi pool create studio -n design --image registry.example.com/studio:1 --
 3. `--allow group:design` on the pool lets them in, and nobody else but admins.
 
 **A pool without such a list is open to everybody who signs in,** also from other teams.
-`pool create` asks for `--allow` or `--everybody` in a Corral newer than 0.10.0. Look at
+Making a pool asks for `--allow` or `--everybody` in a Corral newer than 0.10.0. Look at
 the pools that you made before: `corral vdi pool show POOL`, and
 `corral vdi pool set POOL --allow group:design`.
 
@@ -48,7 +48,8 @@ a right to make VMs or Pods in a namespace is a right to all desktops in it.
 [`deploy/optional/desktops-network.yaml`](../deploy/optional/desktops-network.yaml) closes
 the desktops of a namespace. Only KubeVirt reaches them, which is the way of Corral's
 screens, files and Remote Desktop. Desktops do not reach each other. They reach the
-internet, names and Flight Control, and nothing else in private networks. Add rules for your
+internet, names, Flight Control and Corral's cache of images, and nothing else in private
+networks. An address of its own that Corral gives a VM in a tailnet does not work then. Add rules for your
 registry and file servers.
 
 **It does nothing without a network plugin that enforces NetworkPolicy.** Try it: from a

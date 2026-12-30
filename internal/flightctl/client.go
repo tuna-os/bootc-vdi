@@ -394,6 +394,19 @@ func (c *Client) Fleet(ctx context.Context, fleet string) (Fleet, error) {
 	return Fleet{f.Metadata.Annotations[annoTemplateVersion], spec.OS.Image, spec.Policy.Update, f.Spec.Selector.MatchLabels}, nil
 }
 
+// NewFleet makes a fleet that gives image to the devices with these labels. It never
+// changes one that exists: that is an error.
+func (c *Client) NewFleet(ctx context.Context, name, image string, labels map[string]string) error {
+	return c.call(ctx, http.MethodPost, "/api/v1/fleets", "application/json", map[string]any{
+		"apiVersion": "flightctl.io/v1beta1", "kind": "Fleet",
+		"metadata": map[string]any{"name": name},
+		"spec": map[string]any{
+			"selector": map[string]any{"matchLabels": labels},
+			"template": map[string]any{"spec": map[string]any{"os": map[string]any{"image": image}}},
+		},
+	}, nil)
+}
+
 // FleetImage is the image that a fleet has now. It is empty when the fleet has none.
 func (c *Client) FleetImage(ctx context.Context, fleet string) (string, error) {
 	f, err := c.Fleet(ctx, fleet)

@@ -460,7 +460,7 @@ new_pool() {
     --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" "$@"
 }
 
-check_pool() { desks check "$POOL" --fleet "$FLEET" --storage-class csi-hostpath-sc; }
+check_pool() { desks check --storage-class csi-hostpath-sc; }
 # The network rules of deploy/optional, and one more: here, the registry and Flight
 # Control are in the private network of docker.
 network() {
@@ -496,15 +496,27 @@ apart() { # VM
   ok "only KubeVirt reaches a desktop"
 }
 
+# create_pool: with NO_CREDENTIAL, flightctl gives none. The agents look more often here
+# than the minute that they have from flightctl.
+create_pool() {
+  local real
+  real=$(command -v flightctl)
+  mkdir -p "$WORK/quick"
+  cat >"$WORK/quick/flightctl" <<SH
+#!/bin/sh
+[ -z "\$NO_CREDENTIAL" ] || exit 1
+"$real" "\$@" && printf 'spec-fetch-interval: 0m5s\nstatus-update-interval: 0m5s\n'
+SH
+  chmod +x "$WORK/quick/flightctl"
+  PATH=$WORK/quick:$PATH desks create "$POOL" --fleet "$FLEET" --image "$IMAGE:v1" --size 1 --everybody --expiration 1d \
+    --disk 10Gi --mem 2G --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" --registry-mirror "$(registry)"
+}
+
 pool() {
-  local vm
+  local vm boot
   desks_space
-  fleet v1
 
-  say "Corral makes a pool from the image"
-  new_pool "$POOL" "$IMAGE:v1" 1 --disk 10Gi --mem 2G
-
-  say "The pool joins the fleet"
+  say "The controller"
   network
   if check_pool >"$WORK/check.txt" 2>&1; then cat "$WORK/check.txt"; fail "the check misses nothing without a controller"; fi
   [ "$(grep '^missing' "$WORK/check.txt" | tr -s ' ' | cut -d' ' -f2-3)" = "The controller" ] ||
@@ -513,7 +525,18 @@ pool() {
   controller
   check_pool || fail "the check still misses something"
   rights
-  credential 1
+
+  say "One command makes the pool"
+  # It stops at the last step, because nobody can get a credential.
+  if NO_CREDENTIAL=1 create_pool; then fail "the pool joined without a credential"; fi
+  [ "$(members | wc -l)" = 1 ] || fail "the pool does not have one desktop"
+  boot=$(kubectl -n "$NS" get vm "$(members)" -o jsonpath='{.metadata.uid}')
+  create_pool
+  ok "a second run goes on where the first one stopped"
+  [ "$(kubectl -n "$NS" get vm "$(members)" -o jsonpath='{.metadata.uid}')" = "$boot" ] || fail "the desktop was made twice"
+  grep -q "All desktops have a credential" <<<"$(NO_CREDENTIAL=1 create_pool)" || fail "a third run did something"
+  ok "a third run changes nothing"
+  desks check "$POOL" --fleet "$FLEET" --storage-class csi-hostpath-sc
   vdi pool scale "$POOL" --size "$SIZE" # the new desktop joins like the first one
   [ "$(members | wc -l)" = "$SIZE" ] || fail "the pool does not have $SIZE desktops"
   for vm in $(members); do
@@ -782,6 +805,11 @@ fresh() {
   follow
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "the desktop was made again for nothing"
   ok "nothing happens until the fleet changes again"
+
+  desks create "$POOL" --size 2 --ephemeral --everybody --storage-class csi-hostpath-sc \
+    --follow-image bootc-vdi-follow:dev --registry-mirror "$(registry)" --yes
+  [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "create made a desktop again that was there"
+  ok "create finds a pool that is complete, and changes no desktop"
 
   say "Uninstall"
   desks uninstall --yes
