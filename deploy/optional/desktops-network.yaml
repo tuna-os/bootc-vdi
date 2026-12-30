@@ -12,6 +12,13 @@
 # else in private networks is closed for them. Is your registry, your file server or
 # Flight Control there? Then add a second NetworkPolicy that allows it: they add up.
 #
+# Look at the names of the namespaces first. KubeVirt is in another one when an operator
+# installed it, such as kubevirt-hyperconverged or openshift-cnv: with a wrong name here,
+# nobody reaches a desktop over its network. OpenShift also has its names service somewhere else, in
+# openshift-dns at port 5353.
+#
+#   kubectl get kubevirt -A
+#
 # It needs a network plugin that enforces NetworkPolicy, such as Calico or Cilium.
 # Flannel alone ignores it without a word.
 apiVersion: networking.k8s.io/v1

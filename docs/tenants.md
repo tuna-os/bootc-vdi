@@ -52,6 +52,10 @@ internet, names, Flight Control and Corral's cache of images, and nothing else i
 networks. An address of its own that Corral gives a VM in a tailnet does not work then. Add rules for your
 registry and file servers.
 
+**Put your own names in first.** The file expects KubeVirt in the namespace `kubevirt`, and
+`kubectl get kubevirt -A` says where yours is. With a wrong name, Remote Desktop and all else
+that uses the network of the desktop stops. The plain screen goes on.
+
 **It does nothing without a network plugin that enforces NetworkPolicy.** Try it: from a
 desktop, `nc` to port 22 of another one must fail.
 
