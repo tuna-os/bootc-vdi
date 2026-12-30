@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // NoData is the name of the exception for a system that Grype knows nothing about.
@@ -167,8 +168,9 @@ func pinned(image string, g grypeReport) string {
 	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
 		name = image[:i]
 	}
+	// The same image can be in more repositories, with another digest in each.
 	for _, d := range g.Source.Target.RepoDigests {
-		if _, digest, ok := strings.Cut(d, "@"); ok {
+		if repo, digest, ok := strings.Cut(d, "@"); ok && short(repo) == short(name) {
 			return name + "@" + digest
 		}
 	}
@@ -176,6 +178,17 @@ func pinned(image string, g grypeReport) string {
 		return name + "@" + d
 	}
 	return image
+}
+
+// short is the name of a repository without what Docker Hub's names may leave out.
+func short(repo string) string {
+	for _, hub := range []string{"index.docker.io/", "docker.io/"} {
+		if rest, ok := strings.CutPrefix(repo, hub); ok {
+			repo = rest
+			break
+		}
+	}
+	return strings.TrimPrefix(repo, "library/")
 }
 
 // Grype runs the grype command.
@@ -234,7 +247,7 @@ func (run Grype) knows(ctx context.Context, system string) error {
 }
 
 // Worse has what is in next, reaches limit, and is not in now. Without now, all of
-// next that reaches limit. allowed has the reasons for exceptions, by ID.
+// next that reaches limit. allowed is from Allowed.
 func Worse(next Report, now *Report, limit string, allowed map[string]string) []Finding {
 	have := map[string]bool{}
 	if now != nil {
@@ -244,24 +257,47 @@ func Worse(next Report, now *Report, limit string, allowed map[string]string) []
 	}
 	var out []Finding
 	for _, f := range next.Findings {
-		if f.atLeast(limit) && !have[f.key()] && allowed[f.ID] == "" {
+		if f.atLeast(limit) && !have[f.key()] && !f.allowed(allowed) {
 			out = append(out, f)
 		}
 	}
 	return out
 }
 
-// Allowed reads exceptions such as CVE-2026-1=reason.
+func (f Finding) allowed(reasons map[string]string) bool {
+	inPackage := f.ID + ":" + f.Package
+	return reasons[f.ID] != "" || reasons[inPackage] != "" || reasons[inPackage+"@"+f.Version] != ""
+}
+
+// Allowed reads exceptions such as CVE-2026-1=reason. An exception can be for one
+// package, CVE-2026-1:openssl=reason, or for one version, CVE-2026-1:openssl@3.2=reason.
 func Allowed(args []string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, a := range args {
-		id, reason, _ := strings.Cut(a, "=")
-		if id = strings.TrimSpace(id); id == "" || strings.TrimSpace(reason) == "" {
+		what, reason, _ := strings.Cut(a, "=")
+		what, reason = strings.TrimSpace(what), strings.TrimSpace(reason)
+		id, pkg, scoped := strings.Cut(what, ":")
+		if id == "" || reason == "" {
 			return nil, fmt.Errorf("%q needs a reason: ID=why", a)
 		}
-		out[id] = strings.TrimSpace(reason)
+		if scoped && (pkg == "" || strings.HasSuffix(pkg, "@")) {
+			return nil, fmt.Errorf("%q names no package or version: ID:PACKAGE=why or ID:PACKAGE@VERSION=why", a)
+		}
+		out[what] = reason
 	}
 	return out, nil
+}
+
+// Fresh fails if the data of the scan is older than a limit, or does not say how old it is.
+func (r Report) Fresh(limit time.Duration, now time.Time) error {
+	built, err := time.Parse(time.RFC3339, r.Data)
+	if err != nil {
+		return fmt.Errorf("grype does not say how old its data is: %w", err)
+	}
+	if age := now.Sub(built); age > limit {
+		return fmt.Errorf("the data of grype is %d hours old, and the limit is %d. New vulnerabilities are not in it: bring newer data, see `grype db`", int(age.Hours()), int(limit.Hours()))
+	}
+	return nil
 }
 
 // ErrNoData is for an image whose system Grype knows nothing about.

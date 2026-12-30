@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tries `corral bootc-vdi scan` with the real scanner. Needs docker and grype.
+# Tries `corral bootc-vdi scan` with the real scanner. Needs docker, grype and cosign.
 # Usage: scan-test.sh PLUGIN
 set -euo pipefail
 plugin=$1
@@ -38,6 +38,33 @@ passes "what people have today already does not stop one" "$desk:old" --than "$d
 passes "the result names the digest" "$desk:good" --report "$dir/report.json"
 jq -e '.known and (.image | test("/desk@sha256:[0-9a-f]{64}$")) and .data != "" and .scanned != ""' "$dir/report.json" >/dev/null ||
   { cat "$dir/report.json"; echo "FAIL - the report"; exit 1; }
+
+# An exception for one package lets that package through, and nothing else.
+"$plugin" scan "$desk:old" --than "$desk:good" --report "$dir/old.json" >/dev/null 2>&1 || true
+allow() { jq -r --arg what "$1" '.findings[] | "--allow=\(.id):\($what)=a test"' "$dir/old.json"; }
+mapfile -t these < <(allow pillow@9.0.0)
+mapfile -t others < <(allow pillow@9.0.1)
+passes "exceptions for the version let it through" "$desk:old" --than "$desk:good" "${these[@]}"
+stops "exceptions for another version do not" "pillow" "$desk:old" --than "$desk:good" "${others[@]}"
+
+# The data, as on a machine without the internet. It is always older than an hour.
+data=$(dirname "$(grype db status -o json | jq -r .path)")
+passes "the data from a folder" "$desk:good" --grype-db-dir "$(dirname "$data")" --max-data-age 5d
+stops "data that is too old" "max allowed age" "$desk:good" --max-data-age 1h
+stops "a folder without data" "could not scan" "$desk:good" --grype-db-dir "$dir/nothing"
+
+# Signatures. The controller's image is signed by our release, and the other one has
+# a list of its packages too. Nothing is signed here, as that would end in a public log.
+github=(--signer-issuer https://token.actions.githubusercontent.com)
+ours=ghcr.io/tuna-os/bootc-vdi:v0.1.0
+release=https://github.com/tuna-os/bootc-vdi/.github/workflows/release.yml@refs/heads/main
+passes "an image that the release signed" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system" --than "$ours"
+stops "an image that somebody else signed" "no good signature" "$ours" "${github[@]}" --signer-identity "$release-not" --allow "no-data=it has no system"
+stops "an image that nobody signed" "no good signature" "$desk:good" "${github[@]}" --signer-identity "$release"
+stops "a signed image without the attestation" "no good spdxjson attestation" "$ours" "${github[@]}" --signer-identity "$release" --attestation spdxjson --allow "no-data=it has no system"
+theirs=cgr.dev/chainguard/static:latest
+passes "a signed image with the attestation" "$theirs" "${github[@]}" --than "$theirs" --attestation spdxjson \
+  --signer-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main
 
 # Real ones. Few have no vulnerability at all, so each is compared with itself.
 for real in quay.io/centos-bootc/centos-bootc:stream10 quay.io/almalinuxorg/almalinux-bootc:10; do

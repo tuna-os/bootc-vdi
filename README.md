@@ -274,11 +274,23 @@ fleet does not have. Nearly every image has some, so only what is new counts. Wi
 - It prints the image by its digest. Use that name in the fleet, because a tag can name
   another image tomorrow.
 - `--limit` is `high`, unless you give another one. A vulnerability that is used in
-  attacks counts whatever its severity is. Ones without a fix only show as a number.
-- `--allow 'CVE-2026-1=we do not use it'` lets one through. A reason is needed.
+  attacks counts whatever its severity is. Ones without a fix only show as a number,
+  beside the number for the image of today.
+- `--allow 'CVE-2026-1:openssl@3.2.2-6=we do not use it'` lets one through, in that version
+  of that package. Without the version, or without the package, it lets more through. A
+  reason is needed.
+- To see that your own pipeline built the image, add `--signer-identity` and
+  `--signer-issuer`, as in `corral marketplace add` above. The scan then fails unless that
+  identity signed the image with [cosign](https://github.com/sigstore/cosign), by the digest
+  that was scanned. `--attestation spdxjson` also asks for its signed list of packages.
+  Signatures with a key of your own are not checked: use `cosign verify --key` with the
+  name that the scan prints.
 - **If the scanner has no data for the system in the image, the scan fails.** Grype
   itself ends well then, and finds nothing in the packages of the system. New releases
   of Fedora can be like this. `--allow 'no-data=why'` goes on all the same.
+- Grype refuses data that is older than 5 days. `--max-data-age 24h` asks for newer data.
+  Where there is no internet, bring the data in a folder (`grype db`), and name it with
+  `--grype-db-dir`: nothing is downloaded then. `--max-data-age 14d` gives you more time.
 - For the image that people have now, run it each day with `--report FILE`. The file has
   all findings with a fix, the digest, the time, and the age of the data.
 - With `--save`, `corral bootc-vdi status` shows how many serious ones the images have
