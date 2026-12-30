@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const report = `{
@@ -87,6 +89,10 @@ func TestWorse(t *testing.T) {
 		{"what is new", "high", "CVE-1 CVE-3", now, nil},
 		{"a higher limit keeps the ones used in attacks", "critical", "CVE-3", now, nil},
 		{"an exception", "high", "CVE-3", now, map[string]string{"CVE-1": "not used"}},
+		{"an exception for the package", "high", "CVE-3", now, map[string]string{"CVE-1:a": "not used"}},
+		{"an exception for the version", "high", "CVE-3", now, map[string]string{"CVE-1:a@1": "not used"}},
+		{"an exception for another package", "high", "CVE-1 CVE-3", now, map[string]string{"CVE-1:b": "not used"}},
+		{"an exception for another version", "high", "CVE-1 CVE-3", now, map[string]string{"CVE-1:a@2": "not used"}},
 		{"the same image", "low", "", &next, nil},
 	} {
 		if got := ids(Worse(next, c.now, c.limit, c.allowed)); got != c.want {
@@ -99,9 +105,80 @@ func TestAllowed(t *testing.T) {
 	if got, err := Allowed([]string{"CVE-1=a=b"}); err != nil || got["CVE-1"] != "a=b" {
 		t.Errorf("%v, %v", got, err)
 	}
-	for _, bad := range []string{"CVE-1", "CVE-1= ", "=why"} {
+	if got, err := Allowed([]string{"CVE-1:@scope/pkg@1:2.0-1=why"}); err != nil || got["CVE-1:@scope/pkg@1:2.0-1"] != "why" {
+		t.Errorf("%v, %v", got, err)
+	}
+	for _, bad := range []string{"CVE-1", "CVE-1= ", "=why", ":a=why", "CVE-1:=why", "CVE-1:a@=why"} {
 		if _, err := Allowed([]string{bad}); err == nil {
 			t.Errorf("%q passed", bad)
+		}
+	}
+}
+
+func TestPinned(t *testing.T) {
+	for _, c := range []struct {
+		name, image, want string
+		digests           []string
+	}{
+		{"the repository of the image, not the first", "reg:5000/desk:v1", "reg:5000/desk@sha256:2", []string{"other/desk@sha256:1", "reg:5000/desk@sha256:2"}},
+		{"none is of this repository", "reg:5000/desk:v1", "reg:5000/desk@sha256:m", []string{"other/desk@sha256:1"}},
+		{"a name of Docker Hub", "fedora:43", "fedora@sha256:1", []string{"index.docker.io/library/fedora@sha256:1"}},
+		{"no digests", "reg:5000/desk", "reg:5000/desk@sha256:m", nil},
+		{"a digest already", "a/b@sha256:3", "a/b@sha256:3", []string{"a/b@sha256:1"}},
+	} {
+		var g grypeReport
+		g.Source.Target.RepoDigests, g.Source.Target.ManifestDigest = c.digests, "sha256:m"
+		if got := pinned(c.image, g); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+	if got := pinned("a/b:v1", grypeReport{}); got != "a/b:v1" {
+		t.Errorf("without any digest: %s", got)
+	}
+}
+
+func TestSigner(t *testing.T) {
+	var calls []string
+	bad := ""
+	cosign := func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if args[0] == bad {
+			return nil, errors.New("nothing matches")
+		}
+		return nil, nil
+	}
+	s := Signer{Identity: "me", Issuer: "https://issuer", Attestations: []string{"spdxjson"}}
+	if err := s.Verify(t.Context(), cosign, "a/b@sha256:1"); err != nil {
+		t.Fatal(err)
+	}
+	who := " --certificate-identity=me --certificate-oidc-issuer=https://issuer a/b@sha256:1"
+	if want := []string{"verify" + who, "verify-attestation --type=spdxjson" + who}; !slices.Equal(calls, want) {
+		t.Errorf("calls: %q", calls)
+	}
+	for _, bad = range []string{"verify", "verify-attestation"} {
+		if err := s.Verify(t.Context(), cosign, "a/b@sha256:1"); err == nil {
+			t.Errorf("%s failed, and the image passed", bad)
+		}
+	}
+	bad = ""
+	if err := s.Verify(t.Context(), cosign, "a/b:v1"); err == nil {
+		t.Error("an image without a digest passed")
+	}
+	for _, c := range []struct {
+		signer Signer
+		ok     bool
+	}{{Signer{}, true}, {s, true}, {Signer{Identity: "me"}, false}, {Signer{Issuer: "x"}, false}, {Signer{Attestations: []string{"spdxjson"}}, false}} {
+		if err := c.signer.Check(); (err == nil) != c.ok {
+			t.Errorf("%+v: %v", c.signer, err)
+		}
+	}
+}
+
+func TestFresh(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	for data, ok := range map[string]bool{"2026-12-28T12:00:00Z": true, "2026-12-28T11:59:00Z": false, "": false, "B": false} {
+		if err := (Report{Data: data}).Fresh(24*time.Hour, now); (err == nil) != ok {
+			t.Errorf("%q: %v", data, err)
 		}
 	}
 }
