@@ -77,6 +77,14 @@ COPY corral-client.conf /etc/corral-client.conf
 COPY agent.yaml /etc/flightctl/config.yaml
 ```
 
+Has your server a certificate of your own CA? Add the CA to that image. Then the browser
+trusts it, and so do the agent and the updates:
+
+```dockerfile
+COPY ca.pem /etc/pki/ca-trust/source/anchors/site.pem
+RUN update-ca-trust
+```
+
 `agent.yaml` has a credential, so keep that image private. An admin approves each PC in
 Flight Control, because nothing here can check which PC it is.
 
@@ -105,6 +113,7 @@ also with a second factor.
 
 ## Try it
 
-`test.sh IMAGE` boots the image in a VM and looks at its screen. `fleet-test.sh IMAGE`
+`test.sh IMAGE` boots the image in a VM and looks at its screen. `closed-test.sh IMAGE`
+does so without internet, with a server that has a certificate of its own CA. `fleet-test.sh IMAGE`
 lets it join a Flight Control in kind and updates it with a fleet. The `client`
-workflow runs both.
+workflow runs them all.
