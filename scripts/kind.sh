@@ -866,6 +866,41 @@ fresh() {
   [ "$(ACCOUNT=bootc-vdi-follow can create kubevirt.io virtualmachines "$NS")" = false ] || fail "the follower still has rights in $NS"
   [ "$(ACCOUNT=bootc-vdi-follow can get flightctl.io fleets flightctl)" = false ] || fail "the follower still has rights in Flight Control"
   ok "the follower and its rights are gone"
+  from_the_page
+}
+
+# from_the_page: an admin gives the pool a new image in Corral's dashboard, which builds
+# it. The dashboard has the rights of the file that Corral ships, and no others.
+from_the_page() {
+  local url=http://$DASHBOARD/api/vdi/pools dir=$WORK/corral old new vm
+  say "A new image from the dashboard"
+  (cd "$dir" && GOTOOLCHAIN=auto go build -tags bootc -o "$WORK/corral-web" .)
+  kubectl create --dry-run=client -o json -f "$dir/deploy/corral-web.yaml" |
+    jq '(.items // [.])[] | select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding")' | kubectl apply -f -
+  (umask 077 && kubectl config view --raw -o json |
+    jq '.users[].user.as = "system:serviceaccount:corral:corral-web"' >"$WORK/page-kubeconfig")
+  KUBECONFIG=$WORK/page-kubeconfig CORRAL_REGISTRY_MIRROR=$(mirror) CORRAL_VDI_BROKER=1 CORRAL_VDI_NAMESPACES=$NS CORRAL_ADMINS=admin \
+    "$WORK/corral-web" web --addr "$DASHBOARD" >"$WORK/dashboard.log" 2>&1 &
+  # shellcheck disable=SC2064 # this process, and not a later one
+  trap "kill $! 2>/dev/null || true" EXIT
+  until_ok 60 "the dashboard answers" curl -fsS -o /dev/null "http://$DASHBOARD/api/capabilities"
+  old=$(as_admin "$url/vm/$NS/$POOL/image" | jq -r 'select(.canBuild).template')
+  [ -n "$old" ] || fail "the form: $(as_admin "$url/vm/$NS/$POOL/image")"
+  as_admin -X POST -d "{\"image\":\"$IMAGE:v1\",\"from\":\"\",\"try\":true}" "$url/vm/$NS/$POOL/image"
+  until_ok 2400 "the dashboard has built and tried the image" page_is_done "$url"
+  [ -z "$(new_image "$url" .error)" ] || fail "the new image stopped: $(new_image "$url" .error)"
+  new=$(as_admin "$url/vm/$NS/$POOL/image" | jq -r .template)
+  [ "$new" != "$old" ] && [ "$(template_image "$new")" = "$IMAGE:v1" ] || fail "the template $new has $(template_image "$new")"
+  for vm in $(members); do is_from "$vm" "$new" || fail "$vm is from $(made_from "$vm")"; done
+  ok "each desktop has the image that the admin chose"
+}
+as_admin() { curl -fsS -H "Tailscale-User-Login: admin" "$@"; }
+# new_image URL FIELD: what the list of pools says about the image that the pool gets.
+new_image() { as_admin "$1" | jq -r --arg pool "$POOL" ".[] | select(.name == \$pool) | .newImage$2 // empty"; }
+page_is_done() {
+  local now
+  now=$(new_image "$1" "") || return 1
+  [ -z "$now" ] || jq -e .error <<<"$now"
 }
 
 # desktop: what a company would have. People with a real GNOME desktop, an account and
