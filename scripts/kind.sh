@@ -205,7 +205,15 @@ sign_in() {
 
 cluster() {
   say "Cluster and registry"
-  grep -qx "$CLUSTER" <<<"$(kind get clusters 2>/dev/null)" || kind create cluster --name "$CLUSTER" --wait 120s
+  grep -qx "$CLUSTER" <<<"$(kind get clusters 2>/dev/null)" || kind create cluster --name "$CLUSTER" --wait 120s --config - <<YAML
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# closed says there that our registry has no TLS.
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+YAML
   docker inspect "$REGISTRY" >/dev/null 2>&1 ||
     docker run -d --name "$REGISTRY" --network kind docker.io/library/registry:2 >/dev/null
   sudo sed -i "/ api\.$DOMAIN$/d" /etc/hosts
@@ -984,6 +992,14 @@ closed() {
   if reaches https://quay.io/v2/; then fail "the cluster still has internet"; fi
   reaches "http://$reg/v2/" || fail "the cluster does not reach the registry"
   ok "the cluster reaches our registry, and not the internet"
+  # Before a build takes half an hour for nothing.
+  docker exec "$node" crictl pull "$reg/containerdisks/fedora:42" || fail "the cluster cannot get our copy of the builder"
+  # Corral reads the result of a build with the image of KubeVirt's Pod.
+  from=$(docker exec "$node" crictl images -o json | jq -r '[.images[].repoTags[]? | select(contains("/virt-launcher:"))][0]')
+  kubectl run try-reader --rm -i --quiet --restart=Never --image="$from" \
+    --overrides='{"spec":{"securityContext":{"runAsUser":0}}}' --command -- \
+    sh -c 'set -o pipefail; [ "$(id -u)" = 0 ] && dd if=/etc/passwd bs=512 count=1 status=none | tr -cd "A-Za-z_ " | grep -q root' ||
+    fail "KubeVirt's image cannot read a disk for Corral"
   echo "What the cluster has until now:"
   docker exec "$node" crictl images -o json | jq -r '.images[] | (.repoTags[0] // "") + " " + (.repoDigests[0] // "")' | sort
 }
