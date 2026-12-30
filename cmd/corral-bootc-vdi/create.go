@@ -220,7 +220,10 @@ flightctl command.`,
 			if o.context != "" {
 				n.where = append(n.where, "--context="+o.context)
 			}
-			n.settings = flagsFor(cmd, "ephemeral", "accounts", "home-size", "allow", "everybody")
+			if err := homeStorage(cmd); err != nil {
+				return err
+			}
+			n.settings = flagsFor(cmd, "ephemeral", "accounts", "home-size", "home-storage-class", "allow", "everybody")
 			n.build = flagsFor(cmd, "disk", "mem", "cpu", "storage-class", "ssh-key")
 			n.look = func(ctx context.Context) (kube.Pool, error) { return cluster.Pool(ctx, n.pool, n.fleet) }
 			n.follow = func(context.Context) error {
@@ -250,6 +253,7 @@ flightctl command.`,
 	f.String("mem", "", "Memory of each desktop, such as 8G (default: Corral's)")
 	f.Int("cpu", 0, "CPUs of each desktop (default: Corral's)")
 	f.String("storage-class", "", "Storage class of the disks (default: the cluster's)")
+	f.String("home-storage-class", "", "Storage class of the home disks (default: that of --storage-class)")
 	f.String("ssh-key", "", "SSH public key for the desktops (default: ~/.ssh/*.pub)")
 	f.StringVar(&lasts, "expiration", "365d", "How long new desktops can join with the credential")
 	f.StringVar(&mirror, "registry-mirror", "", "Host and port of a mirror of ghcr.io for the builds")
@@ -261,6 +265,19 @@ flightctl command.`,
 	c.MarkFlagsOneRequired("allow", "everybody")
 	c.MarkFlagsMutuallyExclusive("allow", "everybody")
 	return c
+}
+
+// homeStorage puts home disks on the storage of the desktops, if nobody named another.
+// The default of the cluster can be one without snapshots, and so without a backup.
+func homeStorage(cmd *cobra.Command) error {
+	f := cmd.Flags()
+	if f.Changed("home-storage-class") && !f.Changed("home-size") {
+		return errors.New("--home-storage-class needs --home-size")
+	}
+	if f.Changed("home-storage-class") || !f.Changed("home-size") || !f.Changed("storage-class") {
+		return nil
+	}
+	return f.Set("home-storage-class", f.Lookup("storage-class").Value.String())
 }
 
 // ready stops before the first change when something is missing.

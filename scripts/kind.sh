@@ -919,7 +919,7 @@ desktop() {
 
   say "A pool of GNOME desktops"
   fleet v1
-  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --disk 20Gi --mem 4G --cpu 3
+  new_pool "$POOL" "$IMAGE:v1" 1 --ephemeral --accounts --home-size 2Gi --home-storage-class csi-hostpath-sc --disk 20Gi --mem 4G --cpu 3
   follower
 
   say "Ana and Ben work"

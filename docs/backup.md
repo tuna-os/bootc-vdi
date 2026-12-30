@@ -11,6 +11,12 @@ gone with it. Let your backup program, such as Velero, copy the disks to another
 Its own restore can do what is below, as long as the PVC keeps its name, its labels and
 its annotations.
 
+**The storage of the home disks must be able to make snapshots.** `corral bootc-vdi create`
+puts them on the storage of `--storage-class`. `corral vdi pool create` takes the default
+storage of the cluster, unless you name one with `--home-storage-class`. Choose before
+people work there: a disk does not move later. `kubectl get volumesnapshotclass` must list
+the driver that `kubectl get storageclass` shows for it.
+
 ## Save
 
 Do it when the person has no desktop. A snapshot of a disk in use is like a computer that

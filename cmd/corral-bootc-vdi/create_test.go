@@ -152,3 +152,27 @@ func TestFlagsFor(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// Home disks are on the storage that the admin named for the pool.
+func TestHomeStorage(t *testing.T) {
+	for args, want := range map[string]string{
+		"":                                  "",
+		"--home-size=1Gi":                   "--home-size=1Gi",
+		"--storage-class=a":                 "",
+		"--storage-class=a --home-size=1Gi": "--home-size=1Gi --home-storage-class=a",
+		"--storage-class=a --home-size=1Gi --home-storage-class=b": "--home-size=1Gi --home-storage-class=b",
+		"--home-storage-class=b":                                   "error",
+	} {
+		c := createCmd(&options{})
+		if err := c.ParseFlags(strings.Fields(args)); err != nil {
+			t.Fatal(err)
+		}
+		got := "error"
+		if err := homeStorage(c); err == nil {
+			got = strings.Join(flagsFor(c, "home-size", "home-storage-class"), " ")
+		}
+		if got != want {
+			t.Errorf("%q: %q, want %q", args, got, want)
+		}
+	}
+}
