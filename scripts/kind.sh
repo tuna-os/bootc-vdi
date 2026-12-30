@@ -489,11 +489,14 @@ ssh_from() {
   kubectl -n "$1" run "try-$RANDOM" --rm -i --quiet --restart=Never --image=docker.io/library/busybox:1.37 -- \
     sh -c "if sleep 4 | nc -w 8 $to 22 | grep -q SSH; then echo open; else echo closed; fi"
 }
-apart() { # VM
-  # As Corral does it.
+through() { # VM: as Corral does it.
   local hello
-  hello=$(sleep 5 | timeout 20 virtctl port-forward -n "$NS" --stdio "vm/$1" 22 2>/dev/null | tr -d '\0' || true)
-  grep -q SSH <<<"$hello" || fail "nobody reaches the desktop through KubeVirt"
+  hello=$(sleep 5 | timeout 20 virtctl port-forward -n "$NS" --stdio "vm/$1" 22 2>"$WORK/through.txt" | tr -d '\0' || true)
+  grep -q SSH <<<"$hello"
+}
+apart() { # VM
+  # Its agent can answer before its SSH server does.
+  (until_ok 120 "Corral reaches the desktop through KubeVirt" through "$1") || { cat "$WORK/through.txt"; exit 1; }
   [ "$(ssh_from kubevirt "$1")" = open ] || fail "a Pod of KubeVirt does not reach the desktop"
   [ "$(ssh_from default "$1")" = closed ] || fail "a Pod of another namespace reaches the desktop"
   [ "$(ssh_from "$NS" "$1")" = closed ] || fail "a Pod beside the desktops reaches one"

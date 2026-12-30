@@ -117,3 +117,26 @@ func TestFollowInClusterDryRun(t *testing.T) {
 		}
 	}
 }
+
+// Status shows why Corral stopped, and not only that it did.
+func TestRunCorralSaysWhy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/bin:/usr/bin")
+	for script, want := range map[string]string{
+		"echo 'Error: first' >&2; echo 'error: no space (pool did not change)' >&2; echo 'exit status 1' >&2; exit 1": "no space (pool did not change)",
+		"printf 'error: no newline' >&2; exit 1": "no newline",
+		"echo something else >&2; exit 3":        "exit status 3",
+		"echo 'error: a warning' >&2":            "",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "corral"), []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if err := runCorral(t.Context()); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", script, got, want)
+		}
+	}
+}

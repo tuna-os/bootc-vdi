@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -19,8 +21,42 @@ import (
 // runCorral runs Corral's command, which builds the template.
 func runCorral(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "corral", args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	var said lastError
+	cmd.Stdout, cmd.Stderr = os.Stdout, io.MultiWriter(os.Stderr, &said)
+	err := cmd.Run()
+	if err != nil && said.text() != "" {
+		return errors.New(said.text())
+	}
+	return err
+}
+
+// lastError keeps the last line that begins with "error:". The exit status alone does
+// not say why a pool has no new image.
+type lastError struct{ line, last []byte }
+
+const maxLine = 4 << 10
+
+func (e *lastError) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b == '\n' {
+			e.end()
+		} else if len(e.line) < maxLine {
+			e.line = append(e.line, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (e *lastError) end() {
+	if len(e.line) > 6 && strings.EqualFold(string(e.line[:6]), "error:") {
+		e.last = append(e.last[:0], e.line[6:]...)
+	}
+	e.line = e.line[:0]
+}
+
+func (e *lastError) text() string {
+	e.end()
+	return strings.TrimSpace(strings.ToValidUTF8(string(e.last), ""))
 }
 
 // follower gives a pool the image of a fleet.
