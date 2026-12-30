@@ -6,7 +6,7 @@
 #   scripts/kind.sh image   # a bootc desktop image with the agent
 #   scripts/kind.sh pool    # Corral makes a pool from the image, and it joins
 #   scripts/kind.sh test    # people come and go while the image changes
-#   scripts/kind.sh closed  # from here on, the cluster has no internet
+#   scripts/kind.sh closed  # a new cluster that never had internet, after up
 #   scripts/kind.sh fresh   # a pool with a new desktop for each session
 #   scripts/kind.sh desktop # the same with a real desktop: GNOME, accounts and
 #                           # home disks. It makes its own image
@@ -224,6 +224,9 @@ up() {
   cluster
   say "Corral and the plugin"
   corral_tools
+  parts
+}
+parts() {
   say "KubeVirt, storage and Flight Control"
   dns
   kubevirt
@@ -372,9 +375,10 @@ started_again() { running "$1" && [ "$(start_of "$1")" != "$2" ]; }
 
 controller() {
   docker build -q -t bootc-vdi:dev -f "$ROOT/Containerfile" "$ROOT"
-  kind load docker-image bootc-vdi:dev --name "$CLUSTER"
+  local name
+  name=$(ours bootc-vdi:dev)
   # It finds Flight Control and its CA, and waits until the controller works.
-  desks install --image bootc-vdi:dev --yes -- --every=5s --parallel=1
+  desks install --image "$name" --yes -- --every=5s --parallel=1
 }
 
 # credential DAYS: a new credential for the pool, and the pool joins with it.
@@ -758,8 +762,8 @@ follow() { CORRAL_REGISTRY_MIRROR=$(registry) desks follow "$POOL" --fleet "$FLE
 # follower: the same, in the cluster and by itself.
 follower() {
   docker build -q -t bootc-vdi-follow:dev -f "$ROOT/Containerfile.follow" --build-arg "CORRAL_COMMIT=$CORRAL_COMMIT" "$ROOT"
-  kind load docker-image bootc-vdi-follow:dev --name "$CLUSTER"
-  desks follow "$POOL" --fleet "$FLEET" --in-cluster --image bootc-vdi-follow:dev --every 1m --try 10m \
+  FOLLOWER=$(ours bootc-vdi-follow:dev)
+  desks follow "$POOL" --fleet "$FLEET" --in-cluster --image "$FOLLOWER" --every 1m --try 10m \
     --registry-mirror "$(registry)" ${CORRAL_BOOTC_BUILDER_IMAGE:+--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE"} --yes
 }
 in_log() { grep -qF "$1" <<<"$(kubectl -n bootc-vdi logs "deployment/bootc-vdi-follow-$NS-$POOL")"; }
@@ -845,7 +849,7 @@ fresh() {
   ok "nothing happens until the fleet changes again"
 
   desks create "$POOL" --size 2 --ephemeral --everybody --storage-class csi-hostpath-sc \
-    --follow-image bootc-vdi-follow:dev --registry-mirror "$(registry)" \
+    --follow-image "$FOLLOWER" --registry-mirror "$(registry)" \
     ${CORRAL_BOOTC_BUILDER_IMAGE:+--builder-image "$CORRAL_BOOTC_BUILDER_IMAGE"} --yes
   [ "$(kubectl -n "$NS" get vm "$free" -o jsonpath='{.metadata.uid}')" = "$uid" ] || fail "create made a desktop again that was there"
   ok "create finds a pool that is complete, and changes no desktop"
@@ -973,36 +977,64 @@ has '^note the desktop of ana$' "Ana's file is there with the new image"
 CHECKS
 }
 
-# closed: only our registry is left. What a pool still needs from outside, a step after
-# this finds. Installing without internet is not tried: that was before.
+# ours NAME: brings an image of this computer to the cluster, and prints the name that the
+# cluster knows it by. Without internet that is a name in our registry, by digest.
+skopeo_to() { sudo skopeo copy -q --retry-times 5 --dest-tls-verify=false --digestfile "$WORK/digest" "$1" "docker://$2"; }
+ours() {
+  if [ ! -f "$WORK/builder" ]; then
+    kind load docker-image "$1" --name "$CLUSTER" >&2
+    echo "$1"
+    return
+  fi
+  local name
+  name=$(registry)/ours/${1%:*}
+  docker save -o "$WORK/ours.tar" "$1"
+  skopeo_to "docker-archive:$WORK/ours.tar" "$name:dev" >&2
+  sudo rm "$WORK/ours.tar"
+  echo "$name@$(<"$WORK/digest")"
+}
+
+# closed: a new cluster that never had internet. The first one says which images it
+# needs, and they go to our registry. Then all is installed again from there. What this
+# computer does, such as helm and kubectl, still has internet.
 reaches() { docker exec "$CLUSTER-control-plane" curl -sS -m 10 -o /dev/null "$1"; }
 kind_net() { docker network inspect kind | jq -r '.[0].IPAM.Config[].Subnet | select(contains(":") | not)'; }
 closed() {
-  local reg net node=$CLUSTER-control-plane from=quay.io/containerdisks/fedora:42
-  say "No internet"
+  local reg net image host node=$CLUSTER-control-plane builder=quay.io/containerdisks/fedora:42
+  say "All images in our registry"
   reg=$(registry)
-  sudo podman pull -q "$from"
-  sudo podman push -q --tls-verify=false "$from" "$reg/containerdisks/fedora:42"
-  docker exec "$node" mkdir -p "/etc/containerd/certs.d/$reg"
-  printf 'server = "http://%s"\n' "$reg" | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$reg/hosts.toml"
-  echo "$reg/containerdisks/fedora:42" >"$WORK/builder"
+  # Those of kind itself have no digest: they are in its node.
+  docker exec "$node" crictl images -o json |
+    jq -r '.images[] | select((.repoDigests | length) > 0) | .repoTags[]? | select(startswith("docker.io/kindest/") | not)' | sort >"$WORK/images"
+  cat "$WORK/images"
+  # The last one is only for this test: it knocks at the desktops.
+  for image in $(<"$WORK/images") "$builder" docker.io/library/busybox:1.37; do
+    skopeo_to "docker://$image" "$reg/$image"
+  done
+  echo "$reg/$builder" >"$WORK/builder"
+  export CORRAL_BOOTC_BUILDER_IMAGE=$reg/$builder
+  kind delete cluster --name "$CLUSTER"
+  cluster
+
+  say "No internet"
+  [ "$(registry)" = "$reg" ] || fail "our registry has another address now"
+  for host in "$reg" docker.io quay.io registry.k8s.io; do
+    docker exec "$node" mkdir -p "/etc/containerd/certs.d/$host"
+    if [ "$host" = "$reg" ]; then
+      printf 'server = "http://%s"\n' "$reg"
+    else
+      printf 'server = "https://%s"\n[host."http://%s/v2/%s"]\n  capabilities = ["pull", "resolve"]\n  override_path = true\n' "$host" "$reg" "$host"
+    fi | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$host/hosts.toml"
+  done
   reaches https://quay.io/v2/ || fail "the cluster has no internet before"
   net=$(kind_net)
   sudo iptables -I DOCKER-USER -s "$net" ! -d "$net" -j REJECT
   if reaches https://quay.io/v2/; then fail "the cluster still has internet"; fi
   reaches "http://$reg/v2/" || fail "the cluster does not reach the registry"
   ok "the cluster reaches our registry, and not the internet"
-  # Before a build takes half an hour for nothing.
-  docker exec "$node" crictl pull "$reg/containerdisks/fedora:42" || fail "the cluster cannot get our copy of the builder"
-  # Corral reads the result of a build with the image of KubeVirt's Pod.
-  from=$(docker exec "$node" crictl images -o json | jq -r '[.images[].repoTags[]? | select(contains("/virt-launcher:"))][0]')
-  # shellcheck disable=SC2016 # the shell in the Pod expands it
-  kubectl run try-reader --rm -i --quiet --restart=Never --image="$from" \
-    --overrides='{"spec":{"securityContext":{"runAsUser":0}}}' --command -- \
-    sh -c 'set -o pipefail; [ "$(id -u)" = 0 ] && dd if=/etc/passwd bs=512 count=1 status=none | tr -cd "A-Za-z_ " | grep -q root' ||
-    fail "KubeVirt's image cannot read a disk for Corral"
-  echo "What the cluster has until now:"
-  docker exec "$node" crictl images -o json | jq -r '.images[] | (.repoTags[0] // "") + " " + (.repoDigests[0] // "")' | sort
+  docker exec "$node" crictl pull "$reg/$builder" || fail "the cluster cannot get our copy of the builder"
+  parts
+  ok "all is installed without internet"
 }
 
 down() {

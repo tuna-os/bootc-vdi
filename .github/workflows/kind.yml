@@ -41,7 +41,8 @@ jobs:
         include:
           - {name: kind-pool, steps: image pool test}
           - {name: kind-fresh, steps: image fresh}
-          - {name: kind-closed, steps: image closed fresh}
+          - {name: kind-closed-pool, steps: image closed pool}
+          - {name: kind-closed-fresh, steps: image closed fresh}
           - {name: kind-desktop, steps: desktop}
     env:
       KIND_VERSION: v0.30.0
