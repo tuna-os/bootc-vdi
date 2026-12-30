@@ -130,6 +130,9 @@ Where the files of a person are, what a kiosk keeps, and what to back up:
 [docs/adr/0001-user-state.md](docs/adr/0001-user-state.md). To back up what people keep, see
 [docs/backup.md](docs/backup.md).
 
+No internet in the cluster? Each release has `images.txt`: what to copy to your registry, and
+the flag that takes the name of the copy.
+
 Windows desktops, and a site without internet: what works, and what we do not know, is in
 [docs/adr/0002-windows-and-no-internet.md](docs/adr/0002-windows-and-no-internet.md).
 
