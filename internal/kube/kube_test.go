@@ -81,6 +81,7 @@ func clusterOf(t *testing.T, objects string) *Cluster {
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		vms: "VirtualMachineList", instances: "VirtualMachineInstanceList", configMaps: "ConfigMapList", leases: "LeaseList", secrets: "SecretList",
 		services: "ServiceList", bindings: "RoleBindingList", deployments: "DeploymentList", namespaces: "NamespaceList", events: "EventList",
+		kubevirts: "KubeVirtList", storageClasses: "StorageClassList", snapshotClasses: "VolumeSnapshotClassList",
 	}, objs...)
 	return &Cluster{ns: "desks", dyn: client, now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }}
 }

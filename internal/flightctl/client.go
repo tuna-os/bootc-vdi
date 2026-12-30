@@ -354,8 +354,9 @@ type Fleet struct {
 	// Version is the version of the template that its devices should run. It is
 	// empty for a moment after the fleet was made.
 	Version  string
-	Image    string    // may be empty
-	Schedule *Schedule // nil: its devices may update at any time
+	Image    string            // may be empty
+	Schedule *Schedule         // nil: its devices may update at any time
+	Selector map[string]string // the labels of its devices
 }
 
 // Schedule is the updateSchedule of a fleet. Its devices begin an update only for
@@ -371,6 +372,9 @@ func (c *Client) Fleet(ctx context.Context, fleet string) (Fleet, error) {
 	var f struct {
 		Metadata metadata `json:"metadata"`
 		Spec     struct {
+			Selector struct {
+				MatchLabels map[string]string `json:"matchLabels"`
+			} `json:"selector"`
 			Template struct {
 				Spec struct {
 					OS struct {
@@ -387,7 +391,7 @@ func (c *Client) Fleet(ctx context.Context, fleet string) (Fleet, error) {
 		return Fleet{}, err
 	}
 	spec := f.Spec.Template.Spec
-	return Fleet{f.Metadata.Annotations[annoTemplateVersion], spec.OS.Image, spec.Policy.Update}, nil
+	return Fleet{f.Metadata.Annotations[annoTemplateVersion], spec.OS.Image, spec.Policy.Update, f.Spec.Selector.MatchLabels}, nil
 }
 
 // FleetImage is the image that a fleet has now. It is empty when the fleet has none.

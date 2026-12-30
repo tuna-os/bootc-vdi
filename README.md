@@ -47,6 +47,13 @@ the same cluster, and a Corral that is newer than 0.10.0: older ones have no `--
    corral plugin install tuna-os/bootc-vdi --accept-permissions
    ```
 
+   Then let it say what is missing in your cluster. It changes nothing, and you can run
+   it again after each step:
+
+   ```sh
+   corral bootc-vdi check --ephemeral
+   ```
+
 2. Let people get desktops in Corral's web page. Two settings of `corral web` do that,
    and both are off at first:
 
@@ -100,6 +107,7 @@ For desktops that people keep, do steps 1 to 3 and then
 
 | Command | What it does |
 |---|---|
+| `corral bootc-vdi check [POOL --fleet FLEET]` | What is missing before a pool can work, and how to repair it |
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
 | `corral bootc-vdi hours POOL "mon-fri 20:00-06:00 Europe/Berlin"` | Updates of the pool begin [in these hours](#when-updates-may-begin) only. `any` takes them away |

@@ -460,6 +460,7 @@ new_pool() {
     --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" "$@"
 }
 
+check_pool() { desks check "$POOL" --fleet "$FLEET" --storage-class csi-hostpath-sc; }
 # The network rules of deploy/optional, and one more: here, the registry and Flight
 # Control are in the private network of docker.
 network() {
@@ -505,7 +506,12 @@ pool() {
 
   say "The pool joins the fleet"
   network
+  if check_pool >"$WORK/check.txt" 2>&1; then cat "$WORK/check.txt"; fail "the check misses nothing without a controller"; fi
+  [ "$(grep '^missing' "$WORK/check.txt" | tr -s ' ' | cut -d' ' -f2-3)" = "The controller" ] ||
+    { cat "$WORK/check.txt"; fail "the check does not name the controller alone"; }
+  ok "the check says that only the controller is missing"
   controller
+  check_pool || fail "the check still misses something"
   rights
   credential 1
   vdi pool scale "$POOL" --size "$SIZE" # the new desktop joins like the first one
