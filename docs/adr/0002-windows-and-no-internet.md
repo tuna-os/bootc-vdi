@@ -72,7 +72,10 @@ The node took all images under their own names from the registry inside, with a 
 setting of containerd. The computer of the administrator still had internet, for helm and
 the YAML of KubeVirt.
 
-**Not tried:** the scan, and the thin client.
+The scan ran in a container with no way out, with its data and the keys of Sigstore as
+files, and found the signature of a copied image.
+
+**Not tried:** the thin client.
 
 All of this has to come from inside. Names are by digest, so that a copy is the same thing:
 
