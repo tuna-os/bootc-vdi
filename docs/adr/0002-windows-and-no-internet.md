@@ -59,14 +59,19 @@ first test, not after.
 
 ## A site without internet
 
-**Tried, for Linux:** `scripts/kind.sh closed` lets the cluster reach only a registry inside.
-After that a pool with a new desktop for each session was made from a bootc image, got two
-bad images and a good one from its fleet, and people used it. The first runs found two
+**Tried, for Linux:** `scripts/kind.sh closed` makes a cluster that never had internet, and
+reaches only a registry inside. KubeVirt, a storage driver, Flight Control, the controller
+and the follower were installed there. A pool whose desktops update in place joined its
+fleet. A pool with a new desktop for each session was made from a bootc image, got two bad
+images and a good one from its fleet, and people used it. The first runs found two
 things that nobody had listed: the follower could not be told where the image is that makes
 the disks, and Corral took `busybox` from Docker Hub to read the result of a build.
 
-**Not tried:** the installation itself without internet, desktops that update in place, a
-registry with a certificate of the site, the scan, and the thin client.
+The node took all images under their own names from the registry inside, with a mirror
+setting of containerd. The computer of the administrator still had internet, for helm and
+the YAML of KubeVirt.
+
+**Not tried:** a registry with a certificate of the site, the scan, and the thin client.
 
 All of this has to come from inside. Names are by digest, so that a copy is the same thing:
 
@@ -90,8 +95,7 @@ cluster can do the same. Both are settings of the site, and the guide should sho
 ## What to build, in this order
 
 1. A test in a kind cluster whose nodes reach only a registry inside. It finds the names that
-   we forgot, for Linux, without a Windows licence. **Done** for a pool; next, for the
-   installation too.
+   we forgot, for Linux, without a Windows licence. **Done.**
 2. The list of images with digests, as a file in each release. `images.txt` has ours and the
    one that makes the disks. The test of step 1 fails when a pool needs another one.
 3. In Corral: a template VM from a `containerDisk` by digest. It is useful for Linux disks too,
