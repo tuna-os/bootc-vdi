@@ -5,7 +5,8 @@ set -euo pipefail
 plugin=$1
 dir=$(mktemp -d)
 registry=$(docker run -d -p 127.0.0.1::5000 registry:3)
-trap 'docker rm -f "$registry" >/dev/null; rm -rf "$dir"' EXIT
+alone='' net=scan-test-$$
+trap 'docker rm -f "$registry" $alone >/dev/null; docker network rm "$net" >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
 desk="localhost:$(docker port "$registry" 5000 | head -1 | sed 's/.*://')/desk"
 
 # An image with one Python package, on a system that the scanner knows.
@@ -62,6 +63,37 @@ passes "an image that the release signed" "$ours" "${github[@]}" --signer-identi
 stops "an image that somebody else signed" "no good signature" "$ours" "${github[@]}" --signer-identity "$release-not" --allow "no-data=it has no system"
 stops "an image that nobody signed" "no good signature" "$desk:good" "${github[@]}" --signer-identity "$release"
 stops "a signed image without the attestation" "no good spdxjson attestation" "$ours" "${github[@]}" --signer-identity "$release" --attestation spdxjson --allow "no-data=it has no system"
+# Without internet: the keys come from a file, and there is nowhere to download them.
+root=$(find "${TUF_ROOT:-$HOME/.sigstore/root}" -name trusted_root.json | head -1)
+cp "$root" "$dir/trusted_root.json"
+jq '.certificateAuthorities = []' "$root" > "$dir/other_root.json"
+export TUF_ROOT="$dir/no-tuf" TUF_MIRROR=http://127.0.0.1:9
+stops "the keys cannot be downloaded" "no good signature" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system"
+passes "the keys from a file" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system" --than "$ours" --trusted-root "$dir/trusted_root.json"
+stops "a file without the keys that signed it" "no good signature" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system" --trusted-root "$dir/other_root.json"
+unset TUF_ROOT TUF_MIRROR
+
+# All of it with no way out: a copy of the image and of its signature in a registry
+# inside, the data and the keys as files.
+# Not with cosign copy: it leaves signatures like ours behind.
+docker run --rm --network host ghcr.io/oras-project/oras:v1.3.0 cp -r --to-plain-http "$ours" "${desk%/desk}/bootc-vdi:copy" > "$dir/out" 2>&1 ||
+  { cat "$dir/out"; echo "FAIL - the copy"; exit 1; }
+docker network create --internal "$net" >/dev/null
+alone=$(docker run -d --network "$net" --volumes-from "$registry" registry:3)
+inside() { # COMMAND...
+  docker run --rm --network "container:$alone" -v "$(realpath "$plugin"):/bin/plugin:ro" -v "$(command -v grype):/bin/grype:ro" \
+    -v "$(command -v cosign):/bin/cosign:ro" -v "$(dirname "$data"):/data:ro" -v "$dir/trusted_root.json:/keys.json:ro" \
+    -e HOME=/tmp busybox:1.37 "$@" > "$dir/out" 2>&1
+}
+if inside wget -q -T 5 -O /dev/null http://ghcr.io/; then echo "FAIL - there is a way out"; exit 1; fi
+inside wget -q -T 5 -O /dev/null http://localhost:5000/v2/ || { cat "$dir/out"; echo "FAIL - the registry inside does not answer"; exit 1; }
+closed=(--grype-db-dir /data --max-data-age 5d --trusted-root /keys.json "${github[@]}")
+inside plugin scan localhost:5000/bootc-vdi:copy "${closed[@]}" --signer-identity "$release" --allow "no-data=it has no system" --than localhost:5000/bootc-vdi:copy ||
+  { cat "$dir/out"; echo "FAIL - a signed image without internet"; exit 1; }
+echo "ok - a signed image is scanned without internet"
+if inside plugin scan localhost:5000/desk:good "${closed[@]}" --signer-identity "$release"; then echo "FAIL - an image that nobody signed, without internet"; exit 1; fi
+grep -q "no good signature" "$dir/out" || { cat "$dir/out"; echo "FAIL - the reason"; exit 1; }
+echo "ok - one that nobody signed is stopped there too"
 theirs=cgr.dev/chainguard/static:latest
 passes "a signed image with the attestation" "$theirs" "${github[@]}" --than "$theirs" --attestation spdxjson \
   --signer-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main

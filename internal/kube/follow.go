@@ -1,8 +1,10 @@
 package kube
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -12,21 +14,29 @@ import (
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 )
 
+func session(o *unstructured.Unstructured) desk.Session {
+	notes := o.GetAnnotations()
+	return desk.Session{
+		VM: o.GetName(), Golden: notes[desk.AnnoGolden], MadeFrom: notes[desk.AnnoMadeFrom],
+		Ephemeral: o.GetLabels()[desk.LabelMode] == "ephemeral", Taken: toVM(o).Assigned != "",
+	}
+}
+
+func template(o *unstructured.Unstructured) desk.Template {
+	return desk.Template{VM: o.GetName(), Image: o.GetAnnotations()[desk.AnnoImage]}
+}
+
 // Sessions reads the desktops of a pool, and the VMs in no pool, which can be its
 // template.
 func (c *Cluster) Sessions(ctx context.Context, pool string) ([]desk.Session, []desk.Template, error) {
 	var desktops []desk.Session
 	var templates []desk.Template
 	err := c.each(ctx, vms, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
-		notes, labels := o.GetAnnotations(), o.GetLabels()
-		switch labels[desk.LabelPool] {
+		switch o.GetLabels()[desk.LabelPool] {
 		case "":
-			templates = append(templates, desk.Template{VM: o.GetName(), Image: notes[desk.AnnoImage]})
+			templates = append(templates, template(o))
 		case pool:
-			desktops = append(desktops, desk.Session{
-				VM: o.GetName(), Golden: notes[desk.AnnoGolden], MadeFrom: notes[desk.AnnoMadeFrom],
-				Ephemeral: labels[desk.LabelMode] == "ephemeral", Taken: toVM(o).Assigned != "",
-			})
+			desktops = append(desktops, session(o))
 		}
 		return nil
 	})
@@ -36,27 +46,68 @@ func (c *Cluster) Sessions(ctx context.Context, pool string) ([]desk.Session, []
 	return desktops, templates, nil
 }
 
-// Fresh lists the desktops that are made again for each session, with the image that
-// they have. They are not in Flight Control, so the controller knows nothing of them.
-func (c *Cluster) Fresh(ctx context.Context) ([]desk.State, error) {
-	var pools []string
-	err := c.each(ctx, vms, metav1.ListOptions{LabelSelector: desk.LabelMode + "=ephemeral"}, func(o *unstructured.Unstructured) error {
-		if pool := o.GetLabels()[desk.LabelPool]; pool != "" && !slices.Contains(pools, pool) {
-			pools = append(pools, pool)
+// FreshPool is a pool whose desktops are made again for each session. They are not in
+// Flight Control, so the controller knows nothing of them.
+type FreshPool struct {
+	Name     string
+	Desktops []desk.State
+	// NoImage says why the pool did not get a new image. Empty: nothing failed.
+	NoImage string
+}
+
+// FreshPools lists these pools by namespace. A Cluster without a namespace has them all.
+func (c *Cluster) FreshPools(ctx context.Context) (map[string][]FreshPool, error) {
+	type space struct {
+		pools     map[string][]desk.Session
+		templates []desk.Template
+		reasons   map[string]string
+	}
+	spaces := map[string]*space{}
+	err := c.each(ctx, vms, metav1.ListOptions{}, func(o *unstructured.Unstructured) error {
+		s := spaces[o.GetNamespace()]
+		if s == nil {
+			s = &space{pools: map[string][]desk.Session{}, reasons: map[string]string{}}
+			spaces[o.GetNamespace()] = s
+		}
+		if pool := o.GetLabels()[desk.LabelPool]; pool != "" {
+			s.pools[pool] = append(s.pools[pool], session(o))
+			return nil
+		}
+		s.templates = append(s.templates, template(o))
+		if reason := o.GetAnnotations()[desk.AnnoNoImage]; reason != "" {
+			s.reasons[o.GetName()] = reason
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	slices.Sort(pools)
-	var out []desk.State
-	for _, pool := range pools {
-		desktops, templates, err := c.Sessions(ctx, pool)
-		if err != nil {
-			return nil, err
+	out := map[string][]FreshPool{}
+	for ns, s := range spaces {
+		for _, name := range slices.Sorted(maps.Keys(s.pools)) {
+			desktops := s.pools[name]
+			if !slices.ContainsFunc(desktops, func(d desk.Session) bool { return d.Ephemeral }) {
+				continue
+			}
+			p := FreshPool{Name: name, Desktops: desk.Fresh(name, desktops, s.templates)}
+			for _, d := range desktops {
+				p.NoImage = cmp.Or(p.NoImage, s.reasons[d.Golden])
+			}
+			out[ns] = append(out[ns], p)
 		}
-		out = append(out, desk.Fresh(pool, desktops, templates)...)
+	}
+	return out, nil
+}
+
+// Fresh lists the desktops of these pools in the namespace, with the image that they have.
+func (c *Cluster) Fresh(ctx context.Context) ([]desk.State, error) {
+	pools, err := c.FreshPools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []desk.State
+	for _, p := range pools[c.ns] {
+		out = append(out, p.Desktops...)
 	}
 	return out, nil
 }

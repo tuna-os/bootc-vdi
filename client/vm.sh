@@ -56,7 +56,7 @@ serve() { python3 "$here/test-server.py" "$port" >"$work/server.log" 2>&1 & }
 console() { printf '[Journal]\nForwardToConsole=yes\nTTYPath=/dev/ttyS0\nMaxLevelConsole=info\n' >"$1/console.conf"; }
 
 # boot IMAGE GB [NAME]: installs the image on a disk of its own and starts it in a VM.
-# NAME is where the system looks for updates, if not at IMAGE.
+# NAME is where the system looks for updates, if not at IMAGE. NIC adds to its network.
 boot() {
   truncate -s "$2G" "$work/disk.raw"
   sudo podman run --rm --privileged --pid=host --security-opt label=disable -v /dev:/dev \
@@ -65,7 +65,7 @@ boot() {
     --karg console=ttyS0 ${3:+--target-imgref "$3"} /work/disk.raw
   sudo chown "$(id -u)" "$work/disk.raw"
   qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 4096 -display none \
-    -drive "file=$work/disk.raw,format=raw,if=virtio" -nic user,model=virtio-net-pci \
+    -drive "file=$work/disk.raw,format=raw,if=virtio" -nic "user,model=virtio-net-pci${NIC:+,$NIC}" \
     -device virtio-vga,xres=1280,yres=800 -device virtio-keyboard-pci -device virtio-tablet-pci \
     -serial "file:$work/serial.log" -monitor "unix:$work/monitor,server,nowait" &
 }

@@ -1,5 +1,7 @@
-"""The server for test.sh: a page that says what the browser sees and gets."""
+"""The server for the tests: a page that says what the browser sees and gets.
+Usage: test-server.py PORT [CERTIFICATE KEY]"""
 import http.server
+import ssl
 import sys
 
 PAGE = b"""<!doctype html><title>Desktops</title>
@@ -30,4 +32,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         print(args[0], flush=True)
 
 
-http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1])), Handler).serve_forever()
+server = http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1])), Handler)
+if len(sys.argv) > 2:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(sys.argv[2], sys.argv[3])
+    # The handshake is for the thread of the connection, not for the one that accepts.
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+server.serve_forever()

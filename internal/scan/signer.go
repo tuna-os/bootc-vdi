@@ -12,6 +12,8 @@ type Signer struct {
 	Identity     string   // of the certificate, such as the address of a workflow
 	Issuer       string   // who vouches for that identity
 	Attestations []string // types that the signer must have added, such as spdxjson
+	// TrustedRoot is a file with the keys of Sigstore. Empty: cosign gets them.
+	TrustedRoot string
 }
 
 // Check says whether the signer is complete. An empty one is: it checks nothing.
@@ -21,6 +23,8 @@ func (s Signer) Check() error {
 		return errors.New("--signer-identity and --signer-issuer go together")
 	case s.Identity == "" && len(s.Attestations) > 0:
 		return errors.New("--attestation needs --signer-identity and --signer-issuer: anybody can attest something")
+	case s.Identity == "" && s.TrustedRoot != "":
+		return errors.New("--trusted-root needs --signer-identity and --signer-issuer: without them, no signature is checked")
 	}
 	return nil
 }
@@ -31,7 +35,11 @@ func (s Signer) Verify(ctx context.Context, cosign func(ctx context.Context, arg
 	if !strings.Contains(image, "@") {
 		return fmt.Errorf("the scanner gave no digest for %s, so nobody can say who signed it", image)
 	}
-	who := []string{"--certificate-identity=" + s.Identity, "--certificate-oidc-issuer=" + s.Issuer, image}
+	who := []string{"--certificate-identity=" + s.Identity, "--certificate-oidc-issuer=" + s.Issuer}
+	if s.TrustedRoot != "" {
+		who = append(who, "--trusted-root="+s.TrustedRoot)
+	}
+	who = append(who, image)
 	if _, err := cosign(ctx, append([]string{"verify"}, who...)...); err != nil {
 		return fmt.Errorf("no good signature of %s: %w", s.Identity, err)
 	}

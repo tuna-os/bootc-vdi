@@ -44,6 +44,7 @@ func TestSameAsTheFiles(t *testing.T) {
 func TestOtherNamespaces(t *testing.T) {
 	o := options()
 	o.Home, o.Namespaces, o.Fleets, o.Image, o.Args = "ctl", []string{"desks", "labs"}, "fc", "r/x@sha256:1", []string{"--parallel=5"}
+	o.Cluster = "id-1"
 	objs, err := Objects(o)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +61,7 @@ func TestOtherNamespaces(t *testing.T) {
 		}
 		if obj.GetKind() == "Deployment" {
 			for _, want := range []string{
-				`"args":["run","--namespace=desks,labs","--controller-namespace=ctl","--parallel=5"]`,
+				`"args":["run","--namespace=desks,labs","--controller-namespace=ctl","--cluster=id-1","--parallel=5"]`,
 				`"image":"r/x@sha256:1"`, `https://flightctl-api.fc.svc.cluster.local:3443`,
 			} {
 				if !strings.Contains(string(text), want) {

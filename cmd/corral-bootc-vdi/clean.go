@@ -9,6 +9,7 @@ import (
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/flightctl"
+	"github.com/tuna-os/bootc-vdi/internal/kube"
 )
 
 func cleanCmd(o *options) *cobra.Command {
@@ -54,6 +55,9 @@ whether the VM is gone.`,
 			for _, g := range s.Gone {
 				say("%s\tpool %s\tdevice %s", g.VM, g.Pool, g.Device)
 			}
+			if n := unnamed(s.Gone); n > 0 {
+				say("%d of them do not say which cluster they are from. If another cluster uses this Flight Control too, update its controller first: it names the devices of its desktops. Without that, its desktops can be in this list.", n)
+			}
 			if !yes {
 				question := fmt.Sprintf("Remove these %d devices from Flight Control at %s?", len(s.Gone), fc.Server)
 				if err := confirm(cmd.InOrStdin(), out, question); err != nil {
@@ -68,6 +72,7 @@ whether the VM is gone.`,
 				}
 				if done {
 					removed++
+					record(ctx, cluster, kube.Act{Action: "DeviceRemoved", Kind: "VirtualMachine", Name: g.VM, Note: "removed device " + g.Device + " of the deleted desktop from Flight Control"})
 				}
 			}
 			say("Removed %d devices.", removed)
@@ -77,4 +82,15 @@ whether the VM is gone.`,
 	c.Flags().BoolVar(&yes, "yes", false, "Do not ask")
 	account.flags(c)
 	return c
+}
+
+// unnamed counts the devices that do not say which cluster they are from.
+func unnamed(gone []desk.Gone) int {
+	n := 0
+	for _, g := range gone {
+		if g.Cluster == "" {
+			n++
+		}
+	}
+	return n
 }

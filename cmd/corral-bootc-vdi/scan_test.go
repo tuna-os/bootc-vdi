@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,8 +74,14 @@ func TestScanSigner(t *testing.T) {
 	for _, bad := range []error{nil, errors.New("no signatures found")} {
 		var out bytes.Buffer
 		image := ""
-		cosign := func(_ context.Context, args ...string) ([]byte, error) { image = args[len(args)-1]; return nil, bad }
-		s := scanner{grype: grype, cosign: cosign, out: &out, limit: "high", signer: scan.Signer{Identity: "me", Issuer: "x"}}
+		cosign := func(_ context.Context, args ...string) ([]byte, error) {
+			image = args[len(args)-1]
+			if !slices.Contains(args, "--trusted-root=keys.json") {
+				t.Errorf("cosign gets no keys: %q", args)
+			}
+			return nil, bad
+		}
+		s := scanner{grype: grype, cosign: cosign, out: &out, limit: "high", signer: scan.Signer{Identity: "me", Issuer: "x", TrustedRoot: "keys.json"}}
 		err := s.check(t.Context(), "reg/desk:v1", "")
 		if (err == nil) != (bad == nil) || strings.Contains(out.String(), "Signed by me") != (bad == nil) {
 			t.Errorf("cosign says %v: %v\n%s", bad, err, &out)
@@ -83,7 +90,7 @@ func TestScanSigner(t *testing.T) {
 			t.Errorf("cosign looked at %s", image)
 		}
 	}
-	for _, args := range [][]string{{"--signer-identity=", "--signer-issuer="}, {"--signer-identity=me"}, {"--attestation=spdxjson"}} {
+	for _, args := range [][]string{{"--signer-identity=", "--signer-issuer="}, {"--signer-identity=me"}, {"--attestation=spdxjson"}, {"--trusted-root=keys.json"}} {
 		c := root()
 		c.SetArgs(append([]string{"scan", "reg/desk:v1"}, args...))
 		c.SetOut(&bytes.Buffer{})

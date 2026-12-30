@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -19,13 +21,48 @@ import (
 // runCorral runs Corral's command, which builds the template.
 func runCorral(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "corral", args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	var said lastError
+	cmd.Stdout, cmd.Stderr = os.Stdout, io.MultiWriter(os.Stderr, &said)
+	err := cmd.Run()
+	if err != nil && said.text() != "" {
+		return errors.New(said.text())
+	}
+	return err
+}
+
+// lastError keeps the last line that begins with "error:". The exit status alone does
+// not say why a pool has no new image.
+type lastError struct{ line, last []byte }
+
+const maxLine = 4 << 10
+
+func (e *lastError) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b == '\n' {
+			e.end()
+		} else if len(e.line) < maxLine {
+			e.line = append(e.line, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (e *lastError) end() {
+	if len(e.line) > 6 && strings.EqualFold(string(e.line[:6]), "error:") {
+		e.last = append(e.last[:0], e.line[6:]...)
+	}
+	e.line = e.line[:0]
+}
+
+func (e *lastError) text() string {
+	e.end()
+	return strings.TrimSpace(strings.ToValidUTF8(string(e.last), ""))
 }
 
 // follower gives a pool the image of a fleet.
 type follower struct {
 	pool, fleet, namespace, context string
+	try                             time.Duration // how long a new image may take to start; 0 does not try it
 
 	image  func(context.Context, string) (string, error)
 	pools  sessions
@@ -78,6 +115,9 @@ func (f *follower) look(ctx context.Context, now time.Time) error {
 	} else {
 		args = append(args, "--from="+step.From)
 	}
+	if f.try > 0 {
+		args = append(args, "--try="+f.try.String())
+	}
 	fmt.Printf("Pool %s gets %s\n", f.pool, image)
 	if err := f.corral(ctx, args...); err != nil {
 		if ctx.Err() != nil { // somebody stopped us, which says nothing about the image
@@ -106,7 +146,7 @@ func (f *follower) say(ctx context.Context, used map[string]bool, templates []de
 
 func followCmd(o *options) *cobra.Command {
 	var fleet string
-	var every time.Duration
+	var every, try time.Duration
 	var account account
 	in := inCluster{o: o}
 	c := &cobra.Command{
@@ -127,6 +167,12 @@ failed again after an hour. It uses your own account in Kubernetes, which must b
 allowed to build images there, and in Flight Control: the sign-in of the flightctl
 command, or --server and --token-file.
 
+With --try 10m, Corral first starts one VM from the new image that nobody can get. If
+its QEMU guest agent does not answer in that time, the pool keeps its image, as after a
+build that fails. The image needs qemu-guest-agent for this, and the cluster needs room
+for one more desktop. An image that starts and has no working session passes. It needs
+a Corral newer than 0.10.0.
+
 With --in-cluster it runs in the cluster instead, and goes on without you. It gets an
 account of its own there, which can read the fleets and nothing else in Flight Control.
 In the namespace of the pools it can run any VM and read each Secret, because that is
@@ -139,12 +185,15 @@ or a digest of its own: nobody can see here that a tag has moved.`,
 			if every != 0 && every < time.Minute {
 				return errors.New("--every must be a minute or more")
 			}
+			if try != 0 && try < time.Minute {
+				return errors.New("--try must be a minute or more, for example 10m")
+			}
 			if in.on {
 				if every == 0 {
 					every = 5 * time.Minute
 				}
 				in.caFile = account.fc.CAFile
-				return in.install(cmd, deploy.Follow{Pool: args[0], Fleet: fleet, Every: every.String(), Mirror: in.mirror})
+				return in.install(cmd, deploy.Follow{Pool: args[0], Fleet: fleet, Every: every.String(), Try: try, Mirror: in.mirror, Builder: in.builder})
 			}
 			cluster, err := o.connect()
 			if err != nil {
@@ -159,7 +208,7 @@ or a digest of its own: nobody can see here that a tag has moved.`,
 				return err
 			}
 			ctx := cmd.Context()
-			f := &follower{pool: args[0], fleet: fleet, namespace: o.namespaces[0], context: o.context,
+			f := &follower{pool: args[0], fleet: fleet, namespace: o.namespaces[0], context: o.context, try: try,
 				image: fleets.FleetImage, pools: cluster, corral: runCorral}
 			for {
 				err := f.look(ctx, time.Now())
@@ -179,6 +228,7 @@ or a digest of its own: nobody can see here that a tag has moved.`,
 	}
 	c.Flags().StringVar(&fleet, "fleet", "", "Name of the fleet in Flight Control")
 	c.Flags().DurationVar(&every, "every", 0, "Look again after this time, for example 5m (default: look once, and 5m with --in-cluster)")
+	c.Flags().DurationVar(&try, "try", 0, "Start one VM from a new image first, and wait this long for its guest agent, for example 10m")
 	account.flags(c)
 	in.flags(c)
 	if err := c.MarkFlagRequired("fleet"); err != nil {

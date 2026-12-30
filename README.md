@@ -47,6 +47,15 @@ the same cluster, and a Corral that is newer than 0.10.0: older ones have no `--
    corral plugin install tuna-os/bootc-vdi --accept-permissions
    ```
 
+   Then let it say what is missing in your cluster. It changes nothing, and you can run
+   it again after each step:
+
+   ```sh
+   corral bootc-vdi check --ephemeral
+   ```
+
+   `flightctl login` signs you in to Flight Control, which the next steps need.
+
 2. Let people get desktops in Corral's web page. Two settings of `corral web` do that,
    and both are off at first:
 
@@ -58,48 +67,48 @@ the same cluster, and a Corral that is newer than 0.10.0: older ones have no `--
    [Corral's page](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#self-service-broker)
    has the ways to do that.
 
-3. Make a fleet in Flight Control with your image:
-
-   ```yaml
-   apiVersion: flightctl.io/v1beta1
-   kind: Fleet
-   metadata: {name: office}
-   spec:
-     selector: {matchLabels: {corral.dev/pool: office, corral.dev/updates: "on"}}
-     template:
-       spec:
-         os: {image: registry.example.com/desktop:2026-12-29}
-   ```
-
-4. Make the pool, and say who may use it: `--allow` names a login or a group, once for
+3. Make the pool, and say who may use it: `--allow` names a login or a group, once for
    each. `--everybody` lets in everybody who signs in.
 
    ```sh
-   corral vdi pool create office --image registry.example.com/desktop:2026-12-29 --size 25 \
+   corral bootc-vdi create office --image registry.example.com/desktop:2026-12-29 --size 25 \
      --ephemeral --accounts --home-size 20Gi --allow group:office
    ```
+
+   It makes a fleet in Flight Control with this image, has Corral build a template and
+   clone the desktops, and installs what gives the pool each new image of the fleet. If
+   it stops half way, run the same command again. It makes nothing twice.
 
    `--accounts` signs each person in to GNOME with an account of their own. It needs an
    image with GDM, and is a
    [Preview](https://github.com/tuna-os/corral/blob/main/docs/vdi.md#accounts) in Corral.
 
-5. Let the pool follow the fleet. This runs in the cluster and goes on without you:
-
-   ```sh
-   corral bootc-vdi follow office --fleet office --in-cluster
-   ```
-
 After that you only change the image in the fleet, best from Git. Flight Control shows
 no devices for this fleet, and that is right: these desktops live for hours and do not
 join. `corral bootc-vdi status` shows them, with the image of each.
 
-For desktops that people keep, do steps 1 to 3 and then
+For desktops that people keep, do steps 1 and 2 and then
 [this](#desktops-that-people-keep).
+
+Do you keep fleets in Git? Then make this one there, and `create` takes it as it is:
+
+```yaml
+apiVersion: flightctl.io/v1beta1
+kind: Fleet
+metadata: {name: office}
+spec:
+  selector: {matchLabels: {corral.dev/pool: office, corral.dev/updates: "on"}}
+  template:
+    spec:
+      os: {image: registry.example.com/desktop:2026-12-29}
+```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
+| `corral bootc-vdi check [POOL --fleet FLEET]` | What is missing before a pool can work, and how to repair it |
+| `corral bootc-vdi create POOL --image IMAGE` | Makes a pool that updates itself, or finishes one that is half made |
 | `corral bootc-vdi status` | Each desktop, its image and what it waits for |
 | `corral bootc-vdi follow POOL --fleet FLEET` | Gives a pool with [a new desktop for each session](#a-new-desktop-for-each-session) the image of the fleet |
 | `corral bootc-vdi hours POOL "mon-fri 20:00-06:00 Europe/Berlin"` | Updates of the pool begin [in these hours](#when-updates-may-begin) only. `any` takes them away |
@@ -117,8 +126,25 @@ with `--namespace`.
 The controller has health checks and metrics for Prometheus:
 [docs/observability.md](docs/observability.md) has them, and alerts to begin with.
 
+Where the files of a person are, what a kiosk keeps, and what to back up:
+[docs/adr/0001-user-state.md](docs/adr/0001-user-state.md). To back up what people keep, see
+[docs/backup.md](docs/backup.md).
+
+No internet in the cluster? Each release has `images.txt`: what to copy to your registry, and
+the flag that takes the name of the copy. Copy with
+`oras cp -r`, so that the signatures come along: `cosign copy` leaves them behind. Has your
+registry a certificate of your own CA?
+`create` and `follow --in-cluster` take it with `--registry-ca ca.pem`.
+
+Windows desktops, and a site without internet: what works, and what we do not know, is in
+[docs/adr/0002-windows-and-no-internet.md](docs/adr/0002-windows-and-no-internet.md).
+
+More than one team? [docs/tenants.md](docs/tenants.md) says how to keep them apart, and where
+to see who changed what.
+
 Corral shows the same: the widget **Desktop updates** and the page **Desktop
-images** come from this plugin. A person whose desktop has an update waiting sees
+images** come from this plugin. They also show pools with a new desktop for each
+session, which have no controller. A person whose desktop has an update waiting sees
 **Update** beside it. That button needs Corral 0.10.0; `update-now` does the same
 without it.
 
@@ -132,6 +158,10 @@ corral bootc-vdi follow office --fleet office --in-cluster
   makes the free desktops again. One that a person uses changes when they leave.
 - If the build fails, the pool keeps its image and `corral bootc-vdi status` says why.
   `follow` tries that image again after an hour, and another one at once.
+- An image can build and then not start. With `--try 10m`, Corral starts one VM from it
+  first, which nobody can get. If its guest agent does not answer in that time, the pool
+  keeps its image too. The image needs `qemu-guest-agent`. An image that starts and has
+  no working desktop session passes. This needs a Corral newer than 0.10.0.
 - Only the image counts. Other settings of the fleet do not reach these desktops, and
   its `updateSchedule` does not count either: no desktop restarts under a person.
 - Give each image a tag or a digest of its own. `follow` does not see that a tag such as
@@ -167,11 +197,17 @@ the image needs those too: each desktop pulls its updates itself.
    all: `--namespace desks,labs`. Flags for the controller come after `--`, for example
    `-- --parallel=5`.
 
-2. Make the pool, and let it join:
+2. Make the pool:
 
    ```sh
-   corral vdi pool create devs --image registry.example.com/desktop:stable --size 25 \
+   corral bootc-vdi create devs --image registry.example.com/desktop:1 --size 25 \
      --allow group:devs
+   ```
+
+   It makes the fleet and the desktops, and gets the credential with which they join. Do
+   you have a pool already? Then get the credential yourself:
+
+   ```sh
    flightctl certificate request --expiration 365d > agent.yaml
    corral bootc-vdi join devs --fleet devs --agent-config agent.yaml
    rm agent.yaml
@@ -245,9 +281,9 @@ removes it from the claim, so nothing is forced.
 
 ### The credential of a pool ends
 
-New desktops join with the credential that you gave to `join`, and it has an end date.
+New desktops join with the credential of `create` or `join`, and it has an end date.
 `status` and Corral's screens warn 30 days before. Make a new one and run `join`
-again: it replaces the old one. Desktops that have joined do not need it.
+with it: it replaces the old one. Desktops that have joined do not need it.
 
 ### Desktops that were deleted
 
@@ -255,7 +291,9 @@ Their devices stay in Flight Control, because the controller has no right to
 delete a device. `status` shows them as **VM deleted**. `clean` removes them with
 your own account: the sign-in of the `flightctl` command, or `--server` and
 `--token-file`. It asks first. Before it removes a device, it looks again for the
-VM, and it stops if it cannot tell.
+VM, and it stops if it cannot tell. Does [more than one
+cluster](docs/design.md#one-flight-control-for-more-than-one-cluster) use your Flight Control? Then
+update the controller in each of them first.
 
 ## Known vulnerabilities in an image
 
@@ -291,6 +329,11 @@ fleet does not have. Nearly every image has some, so only what is new counts. Wi
 - Grype refuses data that is older than 5 days. `--max-data-age 24h` asks for newer data.
   Where there is no internet, bring the data in a folder (`grype db`), and name it with
   `--grype-db-dir`: nothing is downloaded then. `--max-data-age 14d` gives you more time.
+- **Signatures without internet:** cosign downloads the keys of Sigstore. Bring them as a
+  file and name it with `--trusted-root`. After `cosign initialize` on another computer, it
+  is `trusted_root.json` below `~/.sigstore`. The keys change now and then, so bring it again
+  with each new image. The image in your registry needs its signature beside it:
+  `cosign copy` takes both.
 - For the image that people have now, run it each day with `--report FILE`. The file has
   all findings with a fix, the digest, the time, and the age of the data.
 - With `--save`, `corral bootc-vdi status` shows how many serious ones the images have

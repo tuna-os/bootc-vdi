@@ -40,6 +40,7 @@ type Options struct {
 	Fleets     string   // namespace of Flight Control
 	CA         string   // its CA certificate, PEM
 	Image      string
+	Cluster    string   // its ID, for the devices; empty: not known
 	Args       []string // more flags for the controller
 }
 
@@ -198,6 +199,9 @@ func (o Options) fillDeployment(obj *unstructured.Unstructured) error {
 	old[at] = "--namespace=" + strings.Join(o.Namespaces, ",")
 	if o.Home != homeNamespace {
 		old = append(old, "--controller-namespace="+o.Home)
+	}
+	if o.Cluster != "" {
+		old = append(old, "--cluster="+o.Cluster)
 	}
 	if err := unstructured.SetNestedStringSlice(c, append(old, o.Args...), "args"); err != nil {
 		return err

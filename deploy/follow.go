@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -22,12 +23,29 @@ const (
 	LabelPool  = "bootc-vdi.corral.dev/pool"
 )
 
+// What Corral reads for its builds.
+const (
+	EnvMirror  = "CORRAL_REGISTRY_MIRROR"
+	EnvBuilder = "CORRAL_BOOTC_BUILDER_IMAGE"
+	EnvCA      = "CORRAL_BOOTC_CA_FILE"
+)
+
 // Follow is what a pool that follows its fleet in the cluster needs.
 type Follow struct {
 	Pool, Fleet string
-	Every       string // such as 5m0s
-	Mirror      string // a mirror of ghcr.io for the build; may be empty
+	Every       string        // such as 5m0s
+	Try         time.Duration // for Corral to start a new image first; 0 does not
+	Mirror      string        // a mirror of ghcr.io for the build; may be empty
+	Builder     string        // the image that makes disks from bootc images; empty is Corral's
+	RegistryCA  string        // certificates that the build trusts, in PEM; may be empty
 }
+
+// registryCA is where the Pod has RegistryCA: in an annotation, so that each pool has
+// its own, a new one starts the Pod again, and nothing is left when the pool goes.
+const (
+	registryCANote = "bootc-vdi.corral.dev/registry-ca"
+	registryCADir  = "/etc/registry-ca"
+)
 
 // Deployment is the name of the Deployment for a pool.
 func (f Follow) Deployment(namespace string) string {
@@ -85,15 +103,53 @@ func (o Options) fillFollower(obj *unstructured.Unstructured, f Follow) error {
 		// Kubernetes makes this token and renews it, as for the controller.
 		"--token-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
 	}
-	if f.Mirror != "" {
-		env, _, err := unstructured.NestedSlice(c, "env")
-		if err != nil {
+	if f.Try > 0 {
+		c["args"] = append(c["args"].([]any), "--try="+f.Try.String())
+	}
+	env, _, err := unstructured.NestedSlice(c, "env")
+	if err != nil {
+		return err
+	}
+	caFile := ""
+	if f.RegistryCA != "" {
+		caFile = registryCADir + "/ca.crt"
+		if err := mountCA(obj, c, f.RegistryCA); err != nil {
 			return err
 		}
-		c["env"] = append(env, map[string]any{"name": "CORRAL_REGISTRY_MIRROR", "value": f.Mirror})
+	}
+	for _, e := range []struct{ name, value string }{{EnvMirror, f.Mirror}, {EnvBuilder, f.Builder}, {EnvCA, caFile}} {
+		if e.value != "" {
+			env = append(env, map[string]any{"name": e.name, "value": e.value})
+		}
+	}
+	if len(env) > 0 {
+		c["env"] = env
 	}
 	if err := unstructured.SetNestedSlice(obj.Object, containers, at...); err != nil {
 		return err
 	}
 	return o.stampCA(obj)
+}
+
+// mountCA gives container c of the Deployment the certificates as a file.
+func mountCA(obj *unstructured.Unstructured, c map[string]any, ca string) error {
+	if err := unstructured.SetNestedField(obj.Object, ca, "spec", "template", "metadata", "annotations", registryCANote); err != nil {
+		return err
+	}
+	mounts, _, err := unstructured.NestedSlice(c, "volumeMounts")
+	if err != nil {
+		return err
+	}
+	c["volumeMounts"] = append(mounts, map[string]any{"name": "registry-ca", "mountPath": registryCADir, "readOnly": true})
+	at := []string{"spec", "template", "spec", "volumes"}
+	volumes, _, err := unstructured.NestedSlice(obj.Object, at...)
+	if err != nil {
+		return err
+	}
+	return unstructured.SetNestedSlice(obj.Object, append(volumes, map[string]any{
+		"name": "registry-ca",
+		"downwardAPI": map[string]any{"items": []any{map[string]any{
+			"path": "ca.crt", "fieldRef": map[string]any{"fieldPath": "metadata.annotations['" + registryCANote + "']"},
+		}}},
+	}), at...)
 }

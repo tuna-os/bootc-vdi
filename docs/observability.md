@@ -57,4 +57,5 @@ groups:
         annotations: {summary: "New desktops of pool {{ $labels.pool }} soon cannot join"}
 ```
 
-The log has one JSON object for each line.
+The log has one JSON object for each line. Those with `"msg":"audit"` are
+[what the controller changed](tenants.md#who-did-what).

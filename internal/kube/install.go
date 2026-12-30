@@ -77,6 +77,16 @@ func (c *Cluster) HasNamespaces(ctx context.Context, names []string) error {
 	return nil
 }
 
+// ID is the same as long as the cluster exists, and no other cluster has it: the UID
+// of the namespace kube-system, as others use it too.
+func (c *Cluster) ID(ctx context.Context) (string, error) {
+	o, err := c.dyn.Resource(namespaces).Get(ctx, metav1.NamespaceSystem, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("reading which cluster this is: %w", err)
+	}
+	return string(o.GetUID()), nil
+}
+
 // Installed lists the namespaces in which an account of the controller has
 // rights, by the namespace of that account.
 func (c *Cluster) Installed(ctx context.Context) (map[string][]string, error) {

@@ -41,6 +41,9 @@ jobs:
       - run: client/test.sh localhost/corral-client
         env:
           SHOTS: ${{ runner.temp }}/shots
+      - run: client/closed-test.sh localhost/corral-client
+        env:
+          SHOTS: ${{ runner.temp }}/shots
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

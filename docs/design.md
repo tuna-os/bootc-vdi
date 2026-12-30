@@ -231,14 +231,37 @@ from Git, as Flight Control intends. The plugin never writes to a fleet.
 In the dashboard, the plugin's page **Desktop images** shows for each desktop its
 image and what it waits for, failures first. The controller writes that to a
 ConfigMap, so neither Corral nor its users need an account in Flight Control.
+Pools with a new desktop for each session have no controller. The page and the widget
+read their VMs instead, with the rights that `corral web` has in the cluster. If those are not
+enough, the page says what it does not show.
 
 A deleted VM leaves its device in Flight Control. The controller finds it by the
 UID of the VM in the device's label, and has no right to delete it. An admin does
 that with `corral bootc-vdi clean` and their own account. The command takes only
 devices that the controller of the same cluster has reported. With a kubeconfig
-for another cluster, all desktops would look deleted. It assumes that one cluster
-uses a Flight Control: a second one with the same namespace would see the devices
-of the first as left over.
+for another cluster, all desktops would look deleted.
+
+## One Flight Control for more than one cluster
+
+Two clusters can have the same namespace with VMs of the same names. So:
+
+- **A device belongs to a VM by the UID of the VM,** which no other cluster has. The names
+  on the device are for people.
+- **A device names its cluster** in the label `corral.dev/cluster`. That is the UID of the
+  namespace `kube-system`. `install` reads it and gives it to the controller. Devices that
+  joined earlier get the label too, 50 in each round.
+- **A device of another cluster is never "deleted" here.** A device without the label can be
+  of any cluster. `clean` says so and asks.
+- **Update the controllers of all clusters before you run `clean`.** An older one does not
+  write the label.
+- **A desktop is let in by the UUID of its board.** If you set that UUID yourself in the VMs,
+  do not use the same one in two clusters.
+- **Pools with the same name** are in the same fleet, because its selector has only the
+  name of the pool. Give them other names, or add `corral.dev/cluster` to the selector.
+
+`install` finds Flight Control only in its own cluster, and the controller signs in with the
+account that this cluster gives it. For another cluster you have to give `run` the address, the
+CA and a token yourself. That was not tried.
 
 ## The computers on the desks
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -17,11 +18,47 @@ import (
 // digest.
 var followImage string
 
+const builderHelp = "Image of the VM that makes the disks, if the cluster cannot get Corral's, quay.io/containerdisks/fedora"
+
+const registryCAHelp = "PEM file with the CA of your registry, which the VM that makes the disks then trusts. A --registry-mirror must then have TLS"
+
+// readCA reads such a file. The certificates get into the cluster where others read
+// them, so it must have nothing else, such as a private key.
+func readCA(file string) (string, error) {
+	if file == "" {
+		return "", nil
+	}
+	rest, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	var out []byte
+	for {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return "", fmt.Errorf("%s has a %s. It may have certificates only", file, block.Type)
+		}
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: block.Bytes})...)
+	}
+	if len(out) == 0 {
+		return "", fmt.Errorf("no certificate in %s", file)
+	}
+	// Kubernetes keeps it in an annotation, and those have 256 KiB together.
+	if len(out) > 128<<10 {
+		return "", fmt.Errorf("%s is too big: give the CA of your registry only", file)
+	}
+	return string(out), nil
+}
+
 // inCluster has the flags of follow that are for --in-cluster.
 type inCluster struct {
 	o                             *options
 	on, dryRun, yes               bool
 	image, fleets, mirror, caFile string
+	builder, registryCA           string
 	wait                          time.Duration
 }
 
@@ -33,12 +70,14 @@ func (in *inCluster) flags(c *cobra.Command) {
 	f.StringVar(&in.image, "image", followImage, "With --in-cluster: the image that runs there")
 	f.StringVar(&in.fleets, "flightctl-namespace", "", "With --in-cluster: namespace of Flight Control (default: where it is found)")
 	f.StringVar(&in.mirror, "registry-mirror", "", "With --in-cluster: host and port of a mirror of ghcr.io for the builds")
+	f.StringVar(&in.builder, "builder-image", "", builderHelp+" (with --in-cluster)")
+	f.StringVar(&in.registryCA, "registry-ca", "", registryCAHelp+" (with --in-cluster)")
 	f.DurationVar(&in.wait, "wait", 3*time.Minute, "With --in-cluster: how long to wait until it runs. 0 does not wait")
 	c.MarkFlagsMutuallyExclusive("in-cluster", "server")
 	c.MarkFlagsMutuallyExclusive("in-cluster", "flightctl-config")
 	// The usual check says nothing about a flag that has no use here.
 	c.PreRunE = func(cmd *cobra.Command, _ []string) error {
-		for _, name := range []string{"dry-run", "yes", "image", "flightctl-namespace", "registry-mirror", "wait"} {
+		for _, name := range []string{"dry-run", "yes", "image", "flightctl-namespace", "registry-mirror", "builder-image", "registry-ca", "wait"} {
 			if !in.on && cmd.Flags().Changed(name) {
 				return fmt.Errorf("--%s is only for --in-cluster", name)
 			}
@@ -55,9 +94,12 @@ func (in *inCluster) install(cmd *cobra.Command, f deploy.Follow) error {
 	if len(in.o.namespaces) != 1 {
 		return errors.New("name one namespace with --namespace")
 	}
+	var err error
+	if f.RegistryCA, err = readCA(in.registryCA); err != nil {
+		return err
+	}
 	opts := deploy.Options{Home: in.o.home, Namespaces: in.o.namespaces, Fleets: in.fleets, Image: in.image}
 	var cluster *kube.Cluster
-	var err error
 	if !in.dryRun || opts.Fleets == "" || in.caFile == "" {
 		if cluster, err = in.o.connect(); err != nil {
 			return err
@@ -102,6 +144,7 @@ func (in *inCluster) install(cmd *cobra.Command, f deploy.Follow) error {
 	if err := cluster.Apply(ctx, objs); err != nil {
 		return fmt.Errorf("%w\nIt is installed in part. Run the command again after you repaired this", err)
 	}
+	record(ctx, cluster, kube.Act{Action: "Installed", Kind: "Deployment", Name: name, Namespace: opts.Home, Note: "pool " + f.Pool + " follows fleet " + f.Fleet})
 	if in.wait > 0 {
 		ctx, stop := context.WithTimeout(ctx, in.wait)
 		defer stop()

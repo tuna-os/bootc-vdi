@@ -3,10 +3,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
@@ -37,7 +40,7 @@ func metadata() map[string]any {
 		"api": "corral.plugin/v1", "name": "bootc-vdi", "version": version,
 		"description":       "Desktops join Flight Control, and update while nobody uses them",
 		"capabilities":      []string{"cli-command"},
-		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits, and restart a desktop in use after a limit that you set", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "have Corral build a pool's template from the image of a fleet with your own account, when you ask for it", "install an account and a Deployment that do this in the cluster, when you ask for it", "run the grype and cosign commands on images, when you ask for it", "delete the devices of deleted VMs with your own account, when you ask for it"},
+		"permissions":       []string{"read, start and stop pool VMs", "reserve pool VMs with Leases", "add a cloud-init disk to pool VMs and write its Secret", "mark claims with an update that waits, and restart a desktop in use after a limit that you set", "install a controller and its Roles in the cluster, when you ask for it", "approve and label devices in Flight Control", "have Corral build a pool's template from the image of a fleet with your own account, when you ask for it", "install an account and a Deployment that do this in the cluster, when you ask for it", "make a fleet in Flight Control and a pool with your own accounts, and get a credential with the flightctl command, when you ask for it", "write Events about what you change", "run the grype and cosign commands on images, when you ask for it", "delete the devices of deleted VMs with your own account, when you ask for it"},
 		"supportedBackends": []string{"kubevirt"},
 		"ui": map[string]any{
 			"widgets":  []map[string]string{{"id": "pools", "title": "Desktop updates", "icon": "desktop", "command": "ui pools", "refresh": "30s"}},
@@ -60,6 +63,14 @@ func (o *options) connect() (*kube.Cluster, error) {
 	return kube.Connect(o.context, o.namespaces[0])
 }
 
+// record says in an Event who changed what. The change is made, so no Event is no
+// reason to fail.
+func record(ctx context.Context, cluster *kube.Cluster, a kube.Act) {
+	if err := cluster.Record(ctx, a); err != nil {
+		fmt.Fprintln(os.Stderr, "Warning: it is done, but there is no Event about it:", err)
+	}
+}
+
 func root() *cobra.Command {
 	o := &options{}
 	c := &cobra.Command{
@@ -70,7 +81,7 @@ func root() *cobra.Command {
 	f.StringSliceVarP(&o.namespaces, "namespace", "n", []string{"corral-vms"}, "Namespace of the pools. install and run take more than one")
 	f.StringVar(&o.context, "context", os.Getenv("CORRAL_KUBE_CONTEXT"), "Kubernetes context (default: the current one)")
 	f.StringVar(&o.home, "controller-namespace", "bootc-vdi", "Namespace of the controller")
-	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), hoursCmd(o), followCmd(o), scanCmd(o), cleanCmd(o), uiCmd(o))
+	c.AddCommand(installCmd(o), uninstallCmd(o), joinCmd(o), runCmd(o), statusCmd(o), updateCmd(o), limitCmd(o), hoursCmd(o), followCmd(o), scanCmd(o), cleanCmd(o), checkCmd(o), createCmd(o), uiCmd(o))
 	return c
 }
 
@@ -103,34 +114,11 @@ that have joined do not need it.`,
 			if len(data) == 0 {
 				return fmt.Errorf("%s is empty", config)
 			}
-			ends, err := flightctl.CredentialEnds(data)
-			if err != nil {
-				return fmt.Errorf("%s: %w", config, err)
-			}
-			if !ends.IsZero() && !time.Now().Before(ends) {
-				return fmt.Errorf("the credential in %s ended on %s: request a new one", config, ends.Format(time.DateOnly))
-			}
 			cluster, err := o.connect()
 			if err != nil {
 				return err
 			}
-			names, why, err := cluster.Join(cmd.Context(), args[0], fleet, data, ends)
-			if err != nil && len(names) == 0 {
-				return err
-			}
-			if err != nil {
-				return fmt.Errorf("%d desktops can join now, but not all: %w. Run the command again", len(names), err)
-			}
-			fmt.Printf("%d desktops can join fleet %s\n", len(names), fleet)
-			if why != "" {
-				fmt.Printf("Desktops that the pool gets later do not join: %s. Run this again then\n", why)
-			}
-			if ends.IsZero() {
-				fmt.Printf("%s has no certificate in it, so nothing will say when it ends\n", config)
-				return nil
-			}
-			fmt.Printf("New desktops can join until %s\n", ends.Format(time.DateOnly))
-			return nil
+			return joinPool(cmd.Context(), cluster, cmd.OutOrStdout(), args[0], fleet, config, data)
 		},
 	}
 	c.Flags().StringVar(&fleet, "fleet", "", "Name of the fleet in Flight Control")
@@ -143,17 +131,51 @@ that have joined do not need it.`,
 	return c
 }
 
+// joinPool gives the desktops of a pool the credential in data, which is from a file or
+// from somewhere else.
+func joinPool(ctx context.Context, cluster *kube.Cluster, out io.Writer, pool, fleet, from string, data []byte) error {
+	say := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) } //nolint:errcheck // a terminal
+	ends, err := flightctl.CredentialEnds(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", from, err)
+	}
+	if !ends.IsZero() && !time.Now().Before(ends) {
+		return fmt.Errorf("the credential in %s ended on %s: request a new one", from, ends.Format(time.DateOnly))
+	}
+	names, why, err := cluster.Join(ctx, pool, fleet, data, ends)
+	if err != nil && len(names) == 0 {
+		return err
+	}
+	record(ctx, cluster, kube.Act{Action: "CredentialSet", Kind: "Pool", Name: pool, Note: fmt.Sprintf("a credential to join fleet %s for %d desktops", fleet, len(names))})
+	if err != nil {
+		return fmt.Errorf("%d desktops can join now, but not all: %w. Run the command again", len(names), err)
+	}
+	say("%d desktops can join fleet %s", len(names), fleet)
+	if why != "" {
+		say("Desktops that the pool gets later do not join: %s. Run this again then", why)
+	}
+	if ends.IsZero() {
+		say("%s has no certificate in it, so nothing will say when it ends", from)
+		return nil
+	}
+	say("New desktops can join until %s", ends.Format(time.DateOnly))
+	return nil
+}
+
 func runCmd(o *options) *cobra.Command {
 	var parallel int
 	var drain bool
 	var timeout, every time.Duration
-	var listen string
+	var listen, id string
 	c := &cobra.Command{
 		Use: "run", Args: cobra.NoArgs,
 		Short: "Run the controller (deploy/ runs this in the cluster)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if parallel < 1 || timeout <= 0 || every <= 0 || len(o.namespaces) == 0 {
 				return errors.New("--parallel, --timeout and --every must be more than 0, and --namespace not empty")
+			}
+			if wrong := validation.IsValidLabelValue(id); len(wrong) > 0 {
+				return fmt.Errorf("--cluster %q: %s", id, wrong[0])
 			}
 			fleets, err := flightctl.New(o.fc)
 			if err != nil {
@@ -167,9 +189,10 @@ func runCmd(o *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				log := log.With("namespace", ns)
 				controllers = append(controllers, &desk.Controller{
-					Cluster: cluster, Fleets: fleets, Namespace: ns, Parallel: parallel, Timeout: timeout,
-					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home), Drain: drain,
+					Cluster: desk.Audited{Cluster: cluster, Log: log}, Fleets: desk.AuditedFleets{Fleets: fleets, Log: log}, Namespace: ns, ID: id, Parallel: parallel, Timeout: timeout,
+					Now: time.Now, Log: log, Publish: cluster.Publisher(o.home), Drain: drain,
 					Ended: func(r *desk.Report, err error) { watch.Round(ns, r, err) },
 				})
 			}
@@ -207,6 +230,7 @@ func runCmd(o *options) *cobra.Command {
 	c.Flags().StringVar(&o.fc.Server, "server", os.Getenv("FLIGHTCTL_SERVER"), "Address of Flight Control, https://…")
 	c.Flags().StringVar(&o.fc.CAFile, "ca-file", os.Getenv("FLIGHTCTL_CA_FILE"), "Its CA certificate (default: the system's)")
 	c.Flags().StringVar(&o.fc.TokenFile, "token-file", os.Getenv("FLIGHTCTL_TOKEN_FILE"), "File with the token for it")
+	c.Flags().StringVar(&id, "cluster", "", "ID of this cluster, for a Flight Control that more than one cluster uses. install sets it")
 	c.Flags().IntVar(&parallel, "parallel", 2, "Desktops of a pool that may join or update at once")
 	c.Flags().BoolVar(&drain, "drain", false, "Finish what has begun, and begin nothing. uninstall sets this")
 	c.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "Longest time for one update")
@@ -355,6 +379,7 @@ func updateCmd(o *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "UpdateNow", Kind: "VirtualMachine", Name: args[0], Note: "update to version " + wanted + " now, although a person has it"})
 			fmt.Printf("%s updates to version %s and restarts\n", args[0], wanted)
 			return nil
 		},
@@ -407,6 +432,7 @@ A new limit counts from the next update on: nobody's date comes forward or moves
 			if err != nil {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "LimitSet", Kind: "Pool", Name: args[0], Note: "updates wait for a person for at most: " + args[1]})
 			if limit == 0 {
 				fmt.Printf("Updates of the %d desktops of %s wait until their person agrees or leaves\n", n, args[0])
 				return nil
@@ -447,6 +473,7 @@ so let them end before people come.`,
 			if err != nil {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "HoursSet", Kind: "Pool", Name: args[0], Note: "updates may begin: " + cmp.Or(hours, "any time")})
 			if hours == "" {
 				fmt.Printf("The %d desktops of %s update at any time when nobody uses them\n", n, args[0])
 				return nil
@@ -460,9 +487,9 @@ so let them end before people come.`,
 // uiCmd prints the documents that Corral draws on its screens.
 func uiCmd(o *options) *cobra.Command {
 	c := &cobra.Command{Use: "ui", Hidden: true, Short: "Print a document for Corral's screens"}
-	for name, draw := range map[string]func(map[string]kube.Status, time.Time) document{"desktops": desktopsPage, "pools": poolsWidget} {
+	for name, draw := range map[string]func(screen, time.Time) document{"desktops": desktopsPage, "pools": poolsWidget} {
 		c.AddCommand(&cobra.Command{Use: name, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-			all, err := o.status(cmd.Context())
+			all, err := o.screen(cmd.Context())
 			if err != nil {
 				return err
 			}

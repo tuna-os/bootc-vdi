@@ -91,6 +91,11 @@ name all of them again, and also the flags after --.`,
 				}
 			}
 			var err error
+			if cluster != nil {
+				if opts.Cluster, err = cluster.ID(ctx); err != nil {
+					return err
+				}
+			}
 			if opts.Fleets == "" {
 				if opts.Fleets, err = cluster.FindFlightControl(ctx); err != nil {
 					return err
@@ -143,6 +148,7 @@ name all of them again, and also the flags after --.`,
 			if err := cluster.Apply(ctx, objs); err != nil {
 				return fmt.Errorf("%w\nIt is installed in part. Run the command again after you repaired this", err)
 			}
+			record(ctx, cluster, kube.Act{Action: "Installed", Kind: "Deployment", Name: deploy.Name, Namespace: opts.Home, Note: "installed the controller for " + strings.Join(opts.Namespaces, ", ")})
 			if wait <= 0 {
 				return nil
 			}
