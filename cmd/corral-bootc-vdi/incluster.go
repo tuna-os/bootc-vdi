@@ -102,6 +102,7 @@ func (in *inCluster) install(cmd *cobra.Command, f deploy.Follow) error {
 	if err := cluster.Apply(ctx, objs); err != nil {
 		return fmt.Errorf("%w\nIt is installed in part. Run the command again after you repaired this", err)
 	}
+	record(ctx, cluster, kube.Act{Action: "Installed", Kind: "Deployment", Name: name, Namespace: opts.Home, Note: "pool " + f.Pool + " follows fleet " + f.Fleet})
 	if in.wait > 0 {
 		ctx, stop := context.WithTimeout(ctx, in.wait)
 		defer stop()

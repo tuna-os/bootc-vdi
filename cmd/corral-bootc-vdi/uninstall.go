@@ -89,6 +89,7 @@ image that they have.`,
 			if err := cluster.Remove(ctx, o.home, rights); err != nil {
 				return err
 			}
+			record(ctx, cluster, kube.Act{Action: "Uninstalled", Kind: "Deployment", Name: deploy.Name, Namespace: o.home, Note: "removed the controller and its rights in " + strings.Join(rights, ", ")})
 			say("The controller is gone. Its namespace is still there: kubectl delete namespace %s", o.home)
 			for _, ns := range rights {
 				held, err := cluster.Reserved(ctx, ns)

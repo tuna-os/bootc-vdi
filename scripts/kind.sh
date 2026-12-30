@@ -460,6 +460,41 @@ new_pool() {
     --storage-class csi-hostpath-sc --ssh-key "$(cat "$WORK/ssh.pub")" "$@"
 }
 
+# The network rules of deploy/optional, and one more: here, the registry and Flight
+# Control are in the private network of docker.
+network() {
+  kubectl -n "$NS" apply -f "$ROOT/deploy/optional/desktops-network.yaml"
+  kubectl -n "$NS" apply -f - <<YAML
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: test-registry}
+spec:
+  podSelector: {matchLabels: {kubevirt.io: virt-launcher}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: $(node_ip)/32}
+        - ipBlock: {cidr: $(ip_of "$REGISTRY")/32}
+YAML
+}
+# ssh_from NAMESPACE VM: whether a Pod in that namespace gets an answer of the VM's port 22.
+ssh_from() {
+  local to
+  to=$(kubectl -n "$NS" get vmi "$2" -o jsonpath='{.status.interfaces[0].ipAddress}')
+  kubectl -n "$1" run "try-$RANDOM" --rm -i --quiet --restart=Never --image=docker.io/library/busybox:1.37 -- \
+    sh -c "if sleep 4 | nc -w 8 $to 22 | grep -q SSH; then echo open; else echo closed; fi"
+}
+apart() { # VM
+  # As Corral does it.
+  local hello
+  hello=$(sleep 5 | timeout 20 virtctl port-forward -n "$NS" --stdio "vm/$1" 22 2>/dev/null | tr -d '\0' || true)
+  grep -q SSH <<<"$hello" || fail "nobody reaches the desktop through KubeVirt"
+  [ "$(ssh_from kubevirt "$1")" = open ] || fail "a Pod of KubeVirt does not reach the desktop"
+  [ "$(ssh_from default "$1")" = closed ] || fail "a Pod of another namespace reaches the desktop"
+  [ "$(ssh_from "$NS" "$1")" = closed ] || fail "a Pod beside the desktops reaches one"
+  ok "only KubeVirt reaches a desktop"
+}
+
 pool() {
   local vm
   desks_space
@@ -469,6 +504,7 @@ pool() {
   new_pool "$POOL" "$IMAGE:v1" 1 --disk 10Gi --mem 2G
 
   say "The pool joins the fleet"
+  network
   controller
   rights
   credential 1
@@ -483,9 +519,14 @@ pool() {
   desks status
   until_ok 60 "Prometheus could count the desktops" metrics "bootc_vdi_desktops{namespace=\"$NS\",pool=\"$POOL\",state=\"up to date\"} $SIZE"
 
+  grep -q '"msg":"audit".*"action":"approve"' <<<"$(kubectl -n bootc-vdi logs "$(leader)")" || fail "the controller did not log whom it let in"
+  ok "the log of the controller says what it changed"
+
   say "A new credential"
   grep -q "the credential of pool $POOL ends on" <<<"$(desks status 2>&1 >/dev/null)" || fail "no warning that the credential ends in a day"
   ok "status warns that the credential ends"
+  grep -q ": a credential to join fleet $FLEET" <<<"$(kubectl -n "$NS" get events --field-selector reason=CredentialSet -o json | jq -r '.items[].message')" || fail "no Event says who gave the credential"
+  ok "an Event says who gave it"
   credential 365
   until_ok 60 "the new credential replaces it" lasts 300
   [ -z "$(desks status 2>&1 >/dev/null)" ] || fail "status still warns"
@@ -504,6 +545,7 @@ test_all() {
   other=$(members | grep -vx "$ana")
   until_ok 300 "Ana's desktop is on" online "$ana" "$(boot_of "$ana")"
   boot=$(boot_of "$ana")
+  apart "$ana"
   if checked holes v1; then cat "$WORK/scan.txt"; fail "an image with known vulnerabilities got through"; fi
   grep -q "pillow" "$WORK/scan.txt" || { cat "$WORK/scan.txt"; fail "the scan stopped for another reason"; }
   [ "$(flightctl get fleet "$FLEET" -o json | jq -r .spec.template.spec.os.image)" = "$IMAGE:v1" ] || fail "the fleet has another image"

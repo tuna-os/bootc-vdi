@@ -9,6 +9,7 @@ import (
 
 	"github.com/tuna-os/bootc-vdi/internal/desk"
 	"github.com/tuna-os/bootc-vdi/internal/flightctl"
+	"github.com/tuna-os/bootc-vdi/internal/kube"
 )
 
 func cleanCmd(o *options) *cobra.Command {
@@ -71,6 +72,7 @@ whether the VM is gone.`,
 				}
 				if done {
 					removed++
+					record(ctx, cluster, kube.Act{Action: "DeviceRemoved", Kind: "VirtualMachine", Name: g.VM, Note: "removed device " + g.Device + " of the deleted desktop from Flight Control"})
 				}
 			}
 			say("Removed %d devices.", removed)

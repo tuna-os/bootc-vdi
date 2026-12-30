@@ -117,6 +117,9 @@ with `--namespace`.
 The controller has health checks and metrics for Prometheus:
 [docs/observability.md](docs/observability.md) has them, and alerts to begin with.
 
+More than one team? [docs/tenants.md](docs/tenants.md) says how to keep them apart, and where
+to see who changed what.
+
 Corral shows the same: the widget **Desktop updates** and the page **Desktop
 images** come from this plugin. A person whose desktop has an update waiting sees
 **Update** beside it. That button needs Corral 0.10.0; `update-now` does the same

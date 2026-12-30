@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,6 +60,14 @@ func (o *options) connect() (*kube.Cluster, error) {
 		return nil, errors.New("name one namespace with --namespace")
 	}
 	return kube.Connect(o.context, o.namespaces[0])
+}
+
+// record says in an Event who changed what. The change is made, so no Event is no
+// reason to fail.
+func record(ctx context.Context, cluster *kube.Cluster, a kube.Act) {
+	if err := cluster.Record(ctx, a); err != nil {
+		fmt.Fprintln(os.Stderr, "Warning: it is done, but there is no Event about it:", err)
+	}
 }
 
 func root() *cobra.Command {
@@ -119,6 +128,7 @@ that have joined do not need it.`,
 			if err != nil && len(names) == 0 {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "CredentialSet", Kind: "Pool", Name: args[0], Note: fmt.Sprintf("a credential to join fleet %s for %d desktops", fleet, len(names))})
 			if err != nil {
 				return fmt.Errorf("%d desktops can join now, but not all: %w. Run the command again", len(names), err)
 			}
@@ -171,9 +181,10 @@ func runCmd(o *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				log := log.With("namespace", ns)
 				controllers = append(controllers, &desk.Controller{
-					Cluster: cluster, Fleets: fleets, Namespace: ns, ID: id, Parallel: parallel, Timeout: timeout,
-					Now: time.Now, Log: log.With("namespace", ns), Publish: cluster.Publisher(o.home), Drain: drain,
+					Cluster: desk.Audited{Cluster: cluster, Log: log}, Fleets: desk.AuditedFleets{Fleets: fleets, Log: log}, Namespace: ns, ID: id, Parallel: parallel, Timeout: timeout,
+					Now: time.Now, Log: log, Publish: cluster.Publisher(o.home), Drain: drain,
 					Ended: func(r *desk.Report, err error) { watch.Round(ns, r, err) },
 				})
 			}
@@ -360,6 +371,7 @@ func updateCmd(o *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "UpdateNow", Kind: "VirtualMachine", Name: args[0], Note: "update to version " + wanted + " now, although a person has it"})
 			fmt.Printf("%s updates to version %s and restarts\n", args[0], wanted)
 			return nil
 		},
@@ -412,6 +424,7 @@ A new limit counts from the next update on: nobody's date comes forward or moves
 			if err != nil {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "LimitSet", Kind: "Pool", Name: args[0], Note: "updates wait for a person for at most: " + args[1]})
 			if limit == 0 {
 				fmt.Printf("Updates of the %d desktops of %s wait until their person agrees or leaves\n", n, args[0])
 				return nil
@@ -452,6 +465,7 @@ so let them end before people come.`,
 			if err != nil {
 				return err
 			}
+			record(cmd.Context(), cluster, kube.Act{Action: "HoursSet", Kind: "Pool", Name: args[0], Note: "updates may begin: " + cmp.Or(hours, "any time")})
 			if hours == "" {
 				fmt.Printf("The %d desktops of %s update at any time when nobody uses them\n", n, args[0])
 				return nil

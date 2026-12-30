@@ -1,0 +1,47 @@
+# Only KubeVirt reaches the desktops of a namespace, and they do not reach each other.
+# install does not apply this. Apply it to each namespace of your pools:
+#
+#   kubectl -n desks apply -f deploy/optional/desktops-network.yaml
+#
+# Corral's screens, terminals, files, Remote Desktop and USB devices all go through
+# KubeVirt, so they work as before. A program that opens the address of a desktop
+# itself does not.
+#
+# Desktops may reach the internet, the names service and Flight Control. Everything
+# else in private networks is closed for them. Is your registry, your file server or
+# Flight Control there? Then add a second NetworkPolicy that allows it: they add up.
+#
+# It needs a network plugin that enforces NetworkPolicy, such as Calico or Cilium.
+# Flannel alone ignores it without a word.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desktops
+spec:
+  podSelector:
+    matchLabels:
+      kubevirt.io: virt-launcher # the VMs, and not the Pods that make their disks
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kubevirt}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: flightctl}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+        - ipBlock:
+            cidr: ::/0
+            except: [fc00::/7, fe80::/10]
