@@ -996,6 +996,7 @@ closed() {
   docker exec "$node" crictl pull "$reg/containerdisks/fedora:42" || fail "the cluster cannot get our copy of the builder"
   # Corral reads the result of a build with the image of KubeVirt's Pod.
   from=$(docker exec "$node" crictl images -o json | jq -r '[.images[].repoTags[]? | select(contains("/virt-launcher:"))][0]')
+  # shellcheck disable=SC2016 # the shell in the Pod expands it
   kubectl run try-reader --rm -i --quiet --restart=Never --image="$from" \
     --overrides='{"spec":{"securityContext":{"runAsUser":0}}}' --command -- \
     sh -c 'set -o pipefail; [ "$(id -u)" = 0 ] && dd if=/etc/passwd bs=512 count=1 status=none | tr -cd "A-Za-z_ " | grep -q root' ||
