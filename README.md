@@ -130,6 +130,9 @@ Where the files of a person are, what a kiosk keeps, and what to back up:
 [docs/adr/0001-user-state.md](docs/adr/0001-user-state.md). To back up what people keep, see
 [docs/backup.md](docs/backup.md).
 
+Windows desktops, and a site without internet: what works, and what we do not know, is in
+[docs/adr/0002-windows-and-no-internet.md](docs/adr/0002-windows-and-no-internet.md).
+
 More than one team? [docs/tenants.md](docs/tenants.md) says how to keep them apart, and where
 to see who changed what.
 
