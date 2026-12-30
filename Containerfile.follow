@@ -11,7 +11,7 @@ COPY internal internal
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/plugins/corral-bootc-vdi ./cmd/corral-bootc-vdi
 
 # scripts/kind.sh tests with this commit too.
-ARG CORRAL_COMMIT=bd79895d6be6d5a032a9f5e7db50a928f9c802a1
+ARG CORRAL_COMMIT=5988c6527152c967fae57ae0943e84dffdffec54
 RUN git init -q /corral && cd /corral && \
     git fetch -q --depth 1 https://github.com/tuna-os/corral "$CORRAL_COMMIT" && git checkout -q FETCH_HEAD && \
     export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
