@@ -62,6 +62,15 @@ passes "an image that the release signed" "$ours" "${github[@]}" --signer-identi
 stops "an image that somebody else signed" "no good signature" "$ours" "${github[@]}" --signer-identity "$release-not" --allow "no-data=it has no system"
 stops "an image that nobody signed" "no good signature" "$desk:good" "${github[@]}" --signer-identity "$release"
 stops "a signed image without the attestation" "no good spdxjson attestation" "$ours" "${github[@]}" --signer-identity "$release" --attestation spdxjson --allow "no-data=it has no system"
+# Without internet: the keys come from a file, and there is nowhere to download them.
+root=$(find "${TUF_ROOT:-$HOME/.sigstore/root}" -name trusted_root.json | head -1)
+cp "$root" "$dir/trusted_root.json"
+jq '.certificateAuthorities = []' "$root" > "$dir/other_root.json"
+export TUF_ROOT="$dir/no-tuf" TUF_MIRROR=http://127.0.0.1:9
+stops "the keys cannot be downloaded" "no good signature" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system"
+passes "the keys from a file" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system" --than "$ours" --trusted-root "$dir/trusted_root.json"
+stops "a file without the keys that signed it" "no good signature" "$ours" "${github[@]}" --signer-identity "$release" --allow "no-data=it has no system" --trusted-root "$dir/other_root.json"
+unset TUF_ROOT TUF_MIRROR
 theirs=cgr.dev/chainguard/static:latest
 passes "a signed image with the attestation" "$theirs" "${github[@]}" --than "$theirs" --attestation spdxjson \
   --signer-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main

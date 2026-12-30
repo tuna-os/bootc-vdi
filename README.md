@@ -323,6 +323,11 @@ fleet does not have. Nearly every image has some, so only what is new counts. Wi
 - Grype refuses data that is older than 5 days. `--max-data-age 24h` asks for newer data.
   Where there is no internet, bring the data in a folder (`grype db`), and name it with
   `--grype-db-dir`: nothing is downloaded then. `--max-data-age 14d` gives you more time.
+- **Signatures without internet:** cosign downloads the keys of Sigstore. Bring them as a
+  file and name it with `--trusted-root`. After `cosign initialize` on another computer, it
+  is `trusted_root.json` below `~/.sigstore`. The keys change now and then, so bring it again
+  with each new image. The image in your registry needs its signature beside it:
+  `cosign copy` takes both.
 - For the image that people have now, run it each day with `--report FILE`. The file has
   all findings with a fix, the digest, the time, and the age of the data.
 - With `--save`, `corral bootc-vdi status` shows how many serious ones the images have

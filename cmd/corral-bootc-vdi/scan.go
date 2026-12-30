@@ -186,7 +186,7 @@ the fleet in Git. What people install in their home folder is not in the image.`
 				return err
 			}
 			// An empty variable in a pipeline must not switch the check off.
-			for _, name := range []string{"signer-identity", "signer-issuer"} {
+			for _, name := range []string{"signer-identity", "signer-issuer", "trusted-root"} {
 				if f := cmd.Flags().Lookup(name); f.Changed && f.Value.String() == "" {
 					return fmt.Errorf("--%s is empty", name)
 				}
@@ -239,6 +239,7 @@ the fleet in Git. What people install in their home folder is not in the image.`
 	f.StringVar(&signer.Identity, "signer-identity", "", "Who must have signed the image, such as the address of a workflow")
 	f.StringVar(&signer.Issuer, "signer-issuer", "", "Who vouches for that identity, such as https://token.actions.githubusercontent.com")
 	f.StringArrayVar(&signer.Attestations, "attestation", nil, "What the signer must have attested too, such as spdxjson for a list of the packages")
+	f.StringVar(&signer.TrustedRoot, "trusted-root", "", "File with the keys of Sigstore, for a place without internet (default: cosign downloads them)")
 	f.BoolVar(&save, "save", false, "Keep the numbers in the cluster, for status")
 	f.StringVar(&as, "as", "", "With --save: the name that the fleet has for the image, if you scan it at another address")
 	account.flags(c)

@@ -68,7 +68,7 @@ All of this has to come from inside. Names are by digest, so that a copy is the 
 | Images of the desktops: bootc, and the Windows disk | The template, and each update of a bootc desktop | Yes. bootc needs the mirror in `registries.conf` of the image |
 | The image that turns a bootc image into a disk | Making a template | `CORRAL_BOOTC_BUILDER_IMAGE` names your copy. **Not tried** without internet |
 | Data of grype | `corral bootc-vdi scan` | Yes, `--grype-db-dir`. It refuses data that is too old |
-| Trust root of Sigstore | `scan --signer-identity`, `corral plugin install` | Corral: `CORRAL_SIGSTORE_TRUSTED_ROOT`. The scan: **no option of ours yet** |
+| Trust root of Sigstore | `scan --signer-identity`, `corral plugin install` | Corral: `CORRAL_SIGSTORE_TRUSTED_ROOT`. The scan: `--trusted-root` |
 | The thin client, and its updates | The PCs | Yes, a copy of the image. The PCs must know its name |
 | Time | Certificates, busy hours | An NTP server inside |
 
@@ -83,12 +83,11 @@ cluster can do the same. Both are settings of the site, and the guide should sho
 1. A test that installs all of it in a kind cluster whose nodes reach only a registry inside.
    It finds the names that we forgot, for Linux, without a Windows licence.
 2. The list of images with digests, as a file in each release, made from what that test needed.
-3. The trust root for `scan`.
-4. In Corral: a template VM from a `containerDisk` by digest. It is useful for Linux disks too,
+3. In Corral: a template VM from a `containerDisk` by digest. It is useful for Linux disks too,
    and CI can test it.
-5. A recipe for the Windows image. **Only when somebody has the licence and runs it.**
+4. A recipe for the Windows image. **Only when somebody has the licence and runs it.**
 
-Numbers 1 to 3 help every closed site, so they come before anything for Windows.
+Numbers 1 and 2 help every closed site, so they come before anything for Windows.
 
 ## What we do not know
 
